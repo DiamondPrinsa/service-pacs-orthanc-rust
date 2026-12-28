@@ -22,7 +22,7 @@ Invoke-RestMethod http://127.0.0.1:8080/ready
 
 ## Configuration reference
 
-All variables are optional except the Orthanc URL and credentials. Values shown below are application defaults when a variable is not set. `.env.example` provides safe placeholder values for local development.
+All variables are optional for process startup. The Orthanc URL and credentials are required for readiness and PACS access. Values shown below are application defaults when a variable is not set. [`.env.example`](.env.example) provides safe placeholder values for local development; it contains no working credentials.
 
 | Variable | Default | Allowed values / validation | Secret |
 | --- | --- | --- | --- |
@@ -43,7 +43,7 @@ If Orthanc settings are missing or malformed, the service starts with `/health` 
 
 Production mode requires an HTTPS Orthanc URL. The client disables ambient HTTP proxies and does not follow redirects, so internal PACS URLs and Basic credentials are sent only to the configured Orthanc endpoint.
 
-## Read-only API (Milestone 3)
+## Implemented read-only API
 
 All PACS endpoints are under `/api/v1`. Search query values are validated and encoded as query parameters; callers cannot choose an upstream URL. Search responses use API-owned camelCase models and omit arbitrary DICOM tags, including patient names.
 
@@ -76,4 +76,50 @@ A future authenticated frontend can call the API routes with `fetch`, check the 
 
 Every PACS endpoint calls the `Authorizer` interface before contacting Orthanc. The service's default `DenyAllAuthorizer` rejects every PACS operation, and no client-supplied header is treated as identity. A trusted authentication integration must attach an `AuthenticatedPrincipal`, and an organization-approved authorizer must make resource-level decisions before the service is exposed to callers. Study search additionally checks access to each returned study. The test router injects a test authorizer only for tests.
 
-For copyable Postman and curl examples, response shapes, validation limits, and the current authentication limitation, see [docs/postman-api-examples.md](docs/postman-api-examples.md). An importable collection is available at [docs/postman-api-collection.json](docs/postman-api-collection.json).
+The OpenAPI 3.1 contract for implemented routes is [docs/openapi.yaml](docs/openapi.yaml). For copyable Postman and curl examples, response shapes, validation limits, and the current authentication limitation, see [docs/postman-api-examples.md](docs/postman-api-examples.md). An importable collection is available at [docs/postman-api-collection.json](docs/postman-api-collection.json).
+
+## Compatibility matrix
+
+| DICOM object | Classification | Original DICOM route | Plain content / rendered image | ECG waveform preview |
+| --- | --- | --- | --- | --- |
+| Common image instances (selected CR, DX, mammography, CT, MR, US, PET, Secondary Capture, Visible Light Photographic) | Selected SOP Classes have names; other image classes are `Unknown SOP Class` | Available through the authorized original-instance route | No rendered-image route; Orthanc rendering is not probed. JPEG transfer syntax is not inspected. | Not applicable |
+| 12-lead ECG Waveform Storage | Detected by SOP Class UID `1.2.840.10008.5.1.4.1.1.9.1.1` | Available as original DICOM bytes | No rendered image | Not available; no clinical waveform renderer is implemented |
+| General ECG Waveform Storage | Detected by SOP Class UID `1.2.840.10008.5.1.4.1.1.9.1.2` | Available as original DICOM bytes | No rendered image | Not available; no clinical waveform renderer is implemented |
+| Encapsulated PDF Storage | Detected by SOP Class UID `1.2.840.10008.5.1.4.1.1.104.1` | Available as original DICOM bytes | `/content` streams PDF only when metadata confirms `application/pdf` and matching bulk data | Not applicable |
+| Encapsulated JPEG content | Content MIME is checked from Encapsulated Document metadata; no separate JPEG SOP Class is assumed | Available as original DICOM bytes | `/content` streams JPEG only when metadata confirms `image/jpeg` and matching bulk data. Ordinary JPEG-compressed DICOM pixel data is not extracted or converted. | Not applicable |
+
+The MIME-type checks on `/content` do not mean all objects of a broad SOP Class are supported. Unknown SOP Classes stay unknown. The response reports `renderedImageAvailable: false` for every class because this API does not expose a rendered DICOM representation and does not check instance-specific rendering at Orthanc.
+
+## Docker and local deployment
+
+The multi-stage [Dockerfile](Dockerfile) builds a release binary and runs it as a non-root user. The local [Compose file](compose.yaml) requires a local `.env` copied from `.env.example`, binds the API port to host loopback, runs the container read-only, drops Linux capabilities, and enables `no-new-privileges`.
+
+```powershell
+Copy-Item .env.example .env
+docker compose up --build
+Invoke-RestMethod http://127.0.0.1:8080/health
+```
+
+For production, inject every `ORTHANC_*` credential and other settings through the deployment platform's secret and environment mechanisms. Do not mount `.env` into a production container. Set `API_BIND_ADDR=0.0.0.0:8080` inside a container and publish or route the port only on a private interface. Set the Orthanc DICOMweb URL to a private DNS name reachable from the API container; the Compose file intentionally does not start or expose Orthanc.
+
+## Network, proxy, TLS, and CORS guidance
+
+- Place the API and Orthanc on private, access-controlled networks. Permit API egress only to the configured Orthanc host and DICOMweb TLS port; permit inbound API traffic only from the trusted reverse proxy or approved callers. Orthanc must not be directly reachable from browsers or public networks.
+- Use HTTPS for Orthanc in production; configuration validation rejects an HTTP Orthanc URL in production mode. Install the issuing private CA in the container trust store when using an internal certificate authority. Do not disable certificate verification.
+- Terminate public TLS at a maintained reverse proxy or load balancer. Forward only the required API paths and health/readiness paths, set request and idle timeouts compatible with bounded streaming, and preserve the API response headers. The proxy must not inject identity headers that this service treats as authentication: no trusted identity middleware is implemented here.
+- The production router currently uses `DenyAllAuthorizer`. TLS and a reverse proxy do not replace the missing trusted authentication and authorization integration. Keep PACS routes inaccessible to application users until that integration is deployed and reviewed.
+- Configure `ALLOWED_CORS_ORIGINS` with exact trusted `http(s)://host[:port]` origins. The default is empty. CORS is a browser policy, not authentication; it does not prevent non-browser clients from reaching an exposed API.
+- Keep Orthanc credentials and the internal DICOMweb URL server-side. Do not include them in frontend configuration, browser requests, logs, proxy access logs, or support examples.
+
+## Security review checklist
+
+- [x] Request logs include request ID, method, response status, and handler latency; they do not log query parameters, UIDs, patient data, or bodies.
+- [x] Upstream and configuration errors returned by the API are generic and do not include PACS response bodies, credentials, or internal URLs. Orthanc config debug output is redacted.
+- [x] Upstream requests use a configured base URL and fixed DICOMweb route segments. Redirects and ambient proxies are disabled. BulkDataURI is restricted to the configured origin/root and rejects URL user information, query, and fragment.
+- [x] PACS handlers validate UIDs and call the `Authorizer` before upstream access. The default authorizer denies all operations; identity-provider integration is still required.
+- [x] QIDO JSON is bounded by `MAX_UPSTREAM_RESPONSE_BYTES`; WADO multipart streams are incrementally parsed and bounded by the same limit, including multipart overhead. Implemented handlers do not consume request bodies.
+- [x] Patient-content retrieval responses set `no-store, private`, `Pragma: no-cache`, and `nosniff`.
+- [x] CORS uses exact configured origins, allows only GET, and has no wildcard or credential allowance by default.
+- [x] Unsupported encapsulated types return 415. ECG waveform preview and rendered DICOM image capability remain false; retrieval is not represented as preview support.
+- [ ] Add and review trusted authentication, resource policy, audit requirements, and production identity propagation before enabling PACS access.
+- [ ] Validate TLS certificates, private routing, proxy buffering/timeouts, firewall policy, secret injection, and Orthanc DICOMweb compatibility in the deployment environment.

@@ -199,11 +199,45 @@ curl --request GET '{{baseUrl}}/api/v1/studies/1.2.840.10008.1.2.3.4.5/series/1.
   "instanceNumber": 1,
   "rows": 512,
   "columns": 512,
-  "numberOfFrames": null
+  "numberOfFrames": null,
+  "capabilities": {
+    "detectedType": "CT Image Storage",
+    "originalDicomRetrievalAvailable": true,
+    "renderedImageAvailable": false,
+    "renderedImageReason": "This service does not expose rendered DICOM images, and Orthanc rendering availability has not been probed.",
+    "ecgWaveformPreviewAvailable": false,
+    "ecgWaveformPreviewReason": "This SOP Class is not a supported ECG waveform preview type."
+  }
 }
 ```
 
 - **Common errors:** `403` denied; `400` invalid UID; `404` when no matching instance exists; `502`, `504`, or `408` for upstream/service request failures.
+
+### Retrieve original DICOM instance
+
+- **Purpose:** Stream the original DICOM object. This does not render pixels or waveform samples.
+- **Method and URL:** `GET {{baseUrl}}/api/v1/studies/{{studyInstanceUid}}/series/{{seriesInstanceUid}}/instances/{{sopInstanceUid}}`
+- **Authorization:** Same trusted-principal and per-resource authorization boundary described above; the default remains 403.
+- **Success:** `200 OK`, `Content-Type: application/dicom`, attachment `Content-Disposition`, and no-store cache headers. Consume as a stream or save as a DICOM file; it is not an image URL.
+- **curl:**
+
+```sh
+curl --fail --show-error --output instance.dcm '{{baseUrl}}/api/v1/studies/1.2.840.10008.1.2.3.4.5/series/1.2.840.10008.1.2.3.4.5.6/instances/1.2.840.10008.1.2.3.4.5.6.7'
+```
+
+### Retrieve confirmed encapsulated PDF/JPEG
+
+- **Purpose:** Stream the embedded content only after DICOM metadata confirms Encapsulated Document and declares `application/pdf` or `image/jpeg`.
+- **Method and URL:** `GET {{baseUrl}}/api/v1/studies/{{studyInstanceUid}}/series/{{seriesInstanceUid}}/instances/{{sopInstanceUid}}/content`
+- **Authorization:** Same trusted-principal and per-resource authorization boundary; the default remains 403.
+- **Success:** `200 OK` with `application/pdf` or `image/jpeg`, safe attachment disposition, and no-store cache headers. Other document types return `415 unsupported_content_type`.
+- **curl:**
+
+```sh
+curl --fail --show-error --output document.bin '{{baseUrl}}/api/v1/studies/1.2.840.10008.1.2.3.4.5/series/1.2.840.10008.1.2.3.4.5.6/instances/1.2.840.10008.1.2.3.4.5.6.7/content'
+```
+
+The metadata capability object reports 12-lead and General ECG waveform classes, but `ecgWaveformPreviewAvailable` is false. It also reports `renderedImageAvailable` false because the service has no rendered-image route and does not probe Orthanc's renderer. JPEG transfer syntax for ordinary image instances is not detected or converted.
 
 ## Shared PACS error examples
 
@@ -237,4 +271,4 @@ Other PACS error envelopes use the same `{ "error": { "code", "message" } }` sha
 
 ## Not implemented
 
-The current route table does not implement patient endpoints, series detail, instance detail, DICOM file/bulk-data retrieval, preview/rendering, or arbitrary metadata endpoints. The metadata route above is the only implemented instance-level route. Do not send request bodies to any currently implemented route.
+There are no patient-level routes, series-detail route, arbitrary tag endpoint, image conversion, rendered-image route, or ECG waveform renderer. The instance metadata route returns only its documented allowlist. The service routes are GET-only and define no request bodies.

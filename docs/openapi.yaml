@@ -1,0 +1,455 @@
+openapi: 3.1.0
+info:
+  title: Standalone Orthanc PACS API
+  version: 0.1.0
+  description: >-
+    Read-only, server-side DICOMweb API. Orthanc credentials and upstream URLs
+    are never supplied by clients. PACS routes require a trusted principal and
+    an allowing Authorizer; the default service configuration denies all PACS
+    operations.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development default
+tags:
+  - name: Service
+  - name: Studies
+  - name: Instances
+paths:
+  /health:
+    get:
+      tags: [Service]
+      operationId: health
+      summary: Check that the API process responds
+      responses:
+        '200':
+          description: API process is running; Orthanc is not checked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+  /ready:
+    get:
+      tags: [Service]
+      operationId: readiness
+      summary: Check the configured Orthanc DICOMweb connection
+      responses:
+        '200':
+          description: The authenticated lightweight Orthanc query succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+        '503':
+          description: Orthanc configuration is unavailable or the upstream check failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+  /api/v1/studies:
+    get:
+      tags: [Studies]
+      operationId: searchStudies
+      summary: Search studies using validated QIDO-RS filters
+      description: >-
+        Requires an authenticated principal attached by trusted middleware and
+        an allowing Authorizer. This repository's default Authorizer denies the
+        operation. Search results are filtered by per-study authorization.
+        Unknown or duplicate query parameters are rejected. Numeric limits are
+        capped by MAX_PAGE_SIZE and MAX_PAGE_OFFSET.
+      parameters:
+        - name: patientId
+          in: query
+          schema:
+            type: string
+            maxLength: 64
+            pattern: '^[\x20-\x7E]+$'
+        - name: accessionNumber
+          in: query
+          schema:
+            type: string
+            maxLength: 16
+            pattern: '^[\x20-\x7E]+$'
+        - name: studyDate
+          in: query
+          description: YYYYMMDD or inclusive YYYYMMDD-YYYYMMDD range.
+          schema:
+            type: string
+            pattern: '^\d{8}(-\d{8})?$'
+        - name: modality
+          in: query
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 16
+            pattern: '^[A-Za-z0-9]+$'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 1000000
+            default: 0
+      responses:
+        '200':
+          description: Authorized normalized study page.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudyPage'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '502':
+          $ref: '#/components/responses/UpstreamFailure'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+  /api/v1/studies/{studyInstanceUid}:
+    parameters:
+      - $ref: '#/components/parameters/StudyUid'
+    get:
+      tags: [Studies]
+      operationId: getStudy
+      summary: Get one normalized study summary
+      responses:
+        '200':
+          description: Study summary.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudySummary'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/UpstreamFailure'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+  /api/v1/studies/{studyInstanceUid}/series:
+    parameters:
+      - $ref: '#/components/parameters/StudyUid'
+    get:
+      tags: [Studies]
+      operationId: listStudySeries
+      summary: List normalized series for one study
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 1000000
+            default: 0
+      responses:
+        '200':
+          description: Authorized normalized series page.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeriesPage'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '502':
+          $ref: '#/components/responses/UpstreamFailure'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+  /api/v1/studies/{studyInstanceUid}/series/{seriesInstanceUid}/instances/{sopInstanceUid}/metadata:
+    parameters:
+      - $ref: '#/components/parameters/StudyUid'
+      - $ref: '#/components/parameters/SeriesUid'
+      - $ref: '#/components/parameters/SopInstanceUid'
+    get:
+      tags: [Instances]
+      operationId: getInstanceMetadata
+      summary: Get allowlisted instance metadata and capabilities
+      responses:
+        '200':
+          description: Normalized instance metadata. No arbitrary DICOM tags are returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceMetadata'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/UpstreamFailure'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+  /api/v1/studies/{studyInstanceUid}/series/{seriesInstanceUid}/instances/{sopInstanceUid}:
+    parameters:
+      - $ref: '#/components/parameters/StudyUid'
+      - $ref: '#/components/parameters/SeriesUid'
+      - $ref: '#/components/parameters/SopInstanceUid'
+    get:
+      tags: [Instances]
+      operationId: retrieveDicomInstance
+      summary: Stream the original DICOM instance
+      description: >-
+        Requires ReadInstanceContent authorization. The response is streamed
+        with no-store cache headers and an attachment Content-Disposition.
+      responses:
+        '200':
+          description: Original DICOM instance bytes.
+          headers:
+            Cache-Control:
+              schema: { type: string, example: 'no-store, private' }
+            Content-Disposition:
+              schema: { type: string, example: 'attachment; filename="instance-1.2.3.dcm"' }
+            X-Content-Type-Options:
+              schema: { type: string, example: nosniff }
+          content:
+            application/dicom:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '502':
+          $ref: '#/components/responses/UpstreamFailure'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+  /api/v1/studies/{studyInstanceUid}/series/{seriesInstanceUid}/instances/{sopInstanceUid}/content:
+    parameters:
+      - $ref: '#/components/parameters/StudyUid'
+      - $ref: '#/components/parameters/SeriesUid'
+      - $ref: '#/components/parameters/SopInstanceUid'
+    get:
+      tags: [Instances]
+      operationId: retrieveEncapsulatedContent
+      summary: Stream supported encapsulated PDF or JPEG content
+      description: >-
+        Requires ReadInstanceContent authorization. DICOM metadata must confirm
+        Encapsulated Document content and declare application/pdf or image/jpeg.
+        Waveform objects and ordinary pixel data are not rendered here.
+      responses:
+        '200':
+          description: Original encapsulated document bytes.
+          headers:
+            Cache-Control:
+              schema: { type: string, example: 'no-store, private' }
+            Content-Disposition:
+              schema: { type: string, example: 'attachment; filename="document-1.2.3.pdf"' }
+            X-Content-Type-Options:
+              schema: { type: string, example: nosniff }
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+            image/jpeg:
+              schema: { type: string, format: binary }
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '502':
+          $ref: '#/components/responses/UpstreamFailure'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+components:
+  parameters:
+    StudyUid:
+      name: studyInstanceUid
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/DicomUid' }
+    SeriesUid:
+      name: seriesInstanceUid
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/DicomUid' }
+    SopInstanceUid:
+      name: sopInstanceUid
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/DicomUid' }
+  schemas:
+    DicomUid:
+      type: string
+      maxLength: 64
+      pattern: '^[0-9]+(\.[0-9]+)*$'
+      description: DICOM UID; multi-digit components cannot begin with zero.
+    HealthResponse:
+      type: object
+      required: [status, dependencies]
+      properties:
+        status: { const: ok }
+        dependencies:
+          type: object
+          properties:
+            orthanc:
+              type: object
+              properties:
+                status: { const: not_checked }
+    ReadinessResponse:
+      type: object
+      required: [status, dependencies]
+      properties:
+        status: { type: string, enum: [ready, not_ready] }
+        dependencies:
+          type: object
+          properties:
+            orthanc:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [ok, error] }
+                message: { type: string }
+    Pagination:
+      type: object
+      required: [limit, offset, returned, nextOffset]
+      properties:
+        limit: { type: integer }
+        offset: { type: integer }
+        returned: { type: integer }
+        nextOffset: { type: [integer, 'null'] }
+    StudySummary:
+      type: object
+      required: [studyInstanceUid, studyDate, accessionNumber, modalitiesInStudy, studyDescription, numberOfSeries, numberOfInstances]
+      properties:
+        studyInstanceUid: { $ref: '#/components/schemas/DicomUid' }
+        studyDate: { type: [string, 'null'] }
+        accessionNumber: { type: [string, 'null'] }
+        modalitiesInStudy: { type: array, items: { type: string } }
+        studyDescription: { type: [string, 'null'] }
+        numberOfSeries: { type: [integer, 'null'], minimum: 0 }
+        numberOfInstances: { type: [integer, 'null'], minimum: 0 }
+    StudyPage:
+      type: object
+      required: [items, pagination]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/StudySummary' } }
+        pagination: { $ref: '#/components/schemas/Pagination' }
+    SeriesSummary:
+      type: object
+      required: [seriesInstanceUid, modality, seriesDescription, seriesNumber, numberOfInstances]
+      properties:
+        seriesInstanceUid: { $ref: '#/components/schemas/DicomUid' }
+        modality: { type: [string, 'null'] }
+        seriesDescription: { type: [string, 'null'] }
+        seriesNumber: { type: [integer, 'null'], minimum: 0 }
+        numberOfInstances: { type: [integer, 'null'], minimum: 0 }
+    SeriesPage:
+      type: object
+      required: [items, pagination]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/SeriesSummary' } }
+        pagination: { $ref: '#/components/schemas/Pagination' }
+    InstanceCapabilities:
+      type: object
+      required: [detectedType, originalDicomRetrievalAvailable, renderedImageAvailable, renderedImageReason, ecgWaveformPreviewAvailable, ecgWaveformPreviewReason]
+      properties:
+        detectedType: { type: string }
+        originalDicomRetrievalAvailable: { type: boolean }
+        renderedImageAvailable: { type: boolean, const: false }
+        renderedImageReason: { type: [string, 'null'] }
+        ecgWaveformPreviewAvailable: { type: boolean, const: false }
+        ecgWaveformPreviewReason: { type: [string, 'null'] }
+    InstanceMetadata:
+      type: object
+      required: [studyInstanceUid, seriesInstanceUid, sopInstanceUid, sopClassUid, modality, instanceNumber, rows, columns, numberOfFrames, capabilities]
+      properties:
+        studyInstanceUid: { $ref: '#/components/schemas/DicomUid' }
+        seriesInstanceUid: { $ref: '#/components/schemas/DicomUid' }
+        sopInstanceUid: { $ref: '#/components/schemas/DicomUid' }
+        sopClassUid: { type: [string, 'null'] }
+        modality: { type: [string, 'null'] }
+        instanceNumber: { type: [integer, 'null'], minimum: 0 }
+        rows: { type: [integer, 'null'], minimum: 0 }
+        columns: { type: [integer, 'null'], minimum: 0 }
+        numberOfFrames: { type: [integer, 'null'], minimum: 0 }
+        capabilities: { $ref: '#/components/schemas/InstanceCapabilities' }
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details:
+              type: [object, 'null']
+              properties:
+                reason: { type: string }
+                request_id: { type: string }
+  responses:
+    RequestTimeout:
+      description: Request cancelled or exceeded the API timeout.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        text/plain:
+          schema: { type: string }
+    InvalidRequest:
+      description: Invalid UID, filter, or pagination parameter.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Forbidden:
+      description: Missing trusted principal or authorization denied.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    NotFound:
+      description: Requested resource was not found.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    UnsupportedMediaType:
+      description: Encapsulated content type is not supported.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    UpstreamFailure:
+      description: Generic upstream failure, invalid response, or response-size limit.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    UpstreamTimeout:
+      description: Orthanc request timed out.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
