@@ -6,7 +6,7 @@ Import `postman-api-collection.json` and set the collection variable `baseUrl` t
 
 ## Authentication behavior
 
-`/health` and `/ready` do not require caller authentication. Every `/api/v1/...` PACS route asks the configured `Authorizer` for permission. In this repository, the production router uses `DenyAllAuthorizer`, and `src/auth.rs` explicitly does not interpret any request header as identity. There is no API token, bearer token, API key, Basic Auth, or cookie setup that Postman can use to authorize these requests. Adding such a header will not help: unauthenticated PACS calls return `403 Forbidden` with reason `Authentication is required to access this resource.` Authenticated but unauthorized callers also receive 403. A trusted middleware integration must attach an `AuthenticatedPrincipal` and an approved authorizer must allow the requested resource before PACS calls can succeed.
+`/health` and `/ready` do not require caller authentication. Every `/api/v1/...` PACS route asks the configured `Authorizer` for permission. Without explicit local development auth configuration, the router uses `DenyAllAuthorizer` and PACS calls return `403 Forbidden`. Production does not treat request headers as identity. The local-only static development token is documented in the Rust README; it is not a production credential. A trusted middleware integration must attach an `AuthenticatedPrincipal` and an approved authorizer must allow the requested resource before production PACS calls can succeed.
 
 Orthanc Basic credentials are separate server-side configuration (`ORTHANC_USERNAME` and `ORTHANC_PASSWORD`). They are sent by the service to Orthanc, not by Postman to this API. Keep those credentials out of the collection. `/ready` checks that configured upstream connection; it does not authenticate the Postman caller.
 
@@ -172,6 +172,17 @@ curl --request GET '{{baseUrl}}/api/v1/studies/1.2.840.10008.1.2.3.4.5/series?li
 ```
 
 - **Common errors:** `403` denied; `400` invalid UID/pagination; `502`, `504`, or `408` for upstream/service request failures. There is no separately implemented “study not found” check on this route; an empty upstream series result is a successful empty page.
+
+### List instances in a series
+
+- **Purpose:** Return a page of SOP Instance UIDs and allowlisted technical summary fields for selecting an instance. No patient names or arbitrary DICOM tags are returned.
+- **Method and URL:** `GET {{baseUrl}}/api/v1/studies/{{studyInstanceUid}}/series/{{seriesInstanceUid}}/instances`
+- **Headers/authentication:** No caller credential/header is implemented; the default authorizer denies PACS requests with `403`. A trusted auth integration and allowing resource policy are required for success.
+- **Path parameters:** Required study and series UIDs; both use the numeric dotted UID format described above.
+- **Query parameters:** Optional `limit` and `offset`, with the same configured bounds as the series endpoint.
+- **Example URL:** `{{baseUrl}}/api/v1/studies/1.2.840.10008.1.2.3.4.5/series/1.2.840.10008.1.2.3.4.5.6/instances?limit=20&offset=0`
+- **Success:** `200 OK`, with `items` and `pagination` (`limit`, `offset`, `returned`, `nextOffset`). Each item contains `sopInstanceUid`, nullable `sopClassUid`, `modality`, `instanceNumber`, `rows`, `columns`, and `numberOfFrames`.
+- **Common errors:** `403` denied; `400` invalid UID/pagination; `502`, `504`, or `408` for upstream/service request failures.
 
 ### Get instance metadata
 

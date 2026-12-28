@@ -67,6 +67,20 @@
       "response": []
     },
     {
+      "name": "List series instances",
+      "request": {
+        "method": "GET", "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/studies/{{studyInstanceUid}}/series/{{seriesInstanceUid}}/instances?limit=20&offset=0",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "studies", "{{studyInstanceUid}}", "series", "{{seriesInstanceUid}}", "instances"],
+          "query": [ { "key": "limit", "value": "20" }, { "key": "offset", "value": "0" } ]
+        },
+        "description": "Returns only SOP Instance UIDs and allowlisted technical summary fields. The default authorizer denies PACS access with 403."
+      },
+      "response": []
+    },
+    {
       "name": "Get instance metadata",
       "request": {
         "method": "GET", "header": [],

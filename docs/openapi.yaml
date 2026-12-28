@@ -6,7 +6,9 @@ info:
     Read-only, server-side DICOMweb API. Orthanc credentials and upstream URLs
     are never supplied by clients. PACS routes require a trusted principal and
     an allowing Authorizer; the default service configuration denies all PACS
-    operations.
+    operations. A local-only static development bearer token is available only
+    with explicit development configuration and loopback binding; it is not a
+    production authentication mechanism.
 servers:
   - url: http://127.0.0.1:8080
     description: Local development default
@@ -172,6 +174,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SeriesPage'
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '408':
+          $ref: '#/components/responses/RequestTimeout'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '502':
+          $ref: '#/components/responses/UpstreamFailure'
+        '504':
+          $ref: '#/components/responses/UpstreamTimeout'
+  /api/v1/studies/{studyInstanceUid}/series/{seriesInstanceUid}/instances:
+    parameters:
+      - $ref: '#/components/parameters/StudyUid'
+      - $ref: '#/components/parameters/SeriesUid'
+    get:
+      tags: [Instances]
+      operationId: listSeriesInstances
+      summary: List allowlisted instance summaries for one series
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 1000000
+            default: 0
+      responses:
+        '200':
+          description: Authorized page of instance identifiers and allowlisted technical summary fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstancePage'
         '400':
           $ref: '#/components/responses/InvalidRequest'
         '408':
@@ -378,6 +420,23 @@ components:
       required: [items, pagination]
       properties:
         items: { type: array, items: { $ref: '#/components/schemas/SeriesSummary' } }
+        pagination: { $ref: '#/components/schemas/Pagination' }
+    InstanceSummary:
+      type: object
+      required: [sopInstanceUid, sopClassUid, modality, instanceNumber, rows, columns, numberOfFrames]
+      properties:
+        sopInstanceUid: { $ref: '#/components/schemas/DicomUid' }
+        sopClassUid: { type: [string, 'null'] }
+        modality: { type: [string, 'null'] }
+        instanceNumber: { type: [integer, 'null'], minimum: 0 }
+        rows: { type: [integer, 'null'], minimum: 0 }
+        columns: { type: [integer, 'null'], minimum: 0 }
+        numberOfFrames: { type: [integer, 'null'], minimum: 0 }
+    InstancePage:
+      type: object
+      required: [items, pagination]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/InstanceSummary' } }
         pagination: { $ref: '#/components/schemas/Pagination' }
     InstanceCapabilities:
       type: object
