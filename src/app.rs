@@ -340,7 +340,7 @@ mod integration_tests {
         assert!(text.contains("\"modality\":\"CT\""));
         assert!(!text.contains("MUST NOT LEAK"));
 
-        let instance_body = r#"[{"00080018":{"vr":"UI","Value":["1.2.5"]},"00080016":{"vr":"UI","Value":["1.2.6"]},"00280010":{"vr":"US","Value":[512]},"00280011":{"vr":"US","Value":[512]},"00100010":{"vr":"PN","Value":["MUST NOT LEAK"]}}]"#;
+        let instance_body = r#"[{"00080018":{"vr":"UI","Value":["1.2.5"]},"00080016":{"vr":"UI","Value":["1.2.840.10008.5.1.4.1.1.2"]},"00280010":{"vr":"US","Value":[512]},"00280011":{"vr":"US","Value":[512]},"00100010":{"vr":"PN","Value":["MUST NOT LEAK"]}}]"#;
         let (base_url, _) = setup_mock(StatusCode::OK, instance_body).await;
         let app = router_with_authorizer(config(base_url), Arc::new(AllowAll)).unwrap();
         let response = app
@@ -355,6 +355,10 @@ mod integration_tests {
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("\"sopInstanceUid\":\"1.2.5\""));
         assert!(text.contains("\"rows\":512"));
+        assert!(text.contains("\"detectedType\":\"CT Image Storage\""));
+        assert!(text.contains("\"originalDicomRetrievalAvailable\":true"));
+        assert!(text.contains("\"renderedImageAvailable\":false"));
+        assert!(text.contains("\"ecgWaveformPreviewAvailable\":false"));
         assert!(!text.contains("MUST NOT LEAK"));
     }
 
@@ -368,6 +372,40 @@ mod integration_tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn metadata_response_identifies_ecg_without_claiming_preview_support() {
+        let body = r#"[{"00080018":{"vr":"UI","Value":["1.2.5"]},"00080016":{"vr":"UI","Value":["1.2.840.10008.5.1.4.1.1.9.1.1"]},"00080060":{"vr":"EC","Value":["ECG"]}}]"#;
+        let (base_url, _) = setup_mock(StatusCode::OK, body).await;
+        let app = router_with_authorizer(config(base_url), Arc::new(AllowAll)).unwrap();
+        let response = app
+            .oneshot(request(
+                "/api/v1/studies/1.2.3/series/1.2.4/instances/1.2.5/metadata",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["sopClassUid"], "1.2.840.10008.5.1.4.1.1.9.1.1");
+        assert_eq!(
+            value["capabilities"]["detectedType"],
+            "12-lead ECG Waveform Storage"
+        );
+        assert_eq!(
+            value["capabilities"]["originalDicomRetrievalAvailable"],
+            true
+        );
+        assert_eq!(value["capabilities"]["renderedImageAvailable"], false);
+        assert_eq!(value["capabilities"]["ecgWaveformPreviewAvailable"], false);
+        assert!(
+            value["capabilities"]["ecgWaveformPreviewReason"]
+                .as_str()
+                .unwrap()
+                .contains("not implemented")
+        );
     }
 
     #[tokio::test]
