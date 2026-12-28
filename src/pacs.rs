@@ -404,6 +404,8 @@ impl OrthancDicomwebClient {
         };
         let root = self.base_url.path().trim_end_matches('/');
         if url.origin() != self.base_url.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
             || !(url.path() == root || url.path().starts_with(&format!("{root}/")))
             || url.query().is_some()
             || url.fragment().is_some()
@@ -603,5 +605,32 @@ mod tests {
             )
             .await;
         assert!(matches!(result, Err(PacsError::Timeout)));
+    }
+
+    #[test]
+    fn bulk_data_uri_rejects_userinfo_and_paths_outside_configured_root() {
+        let config = OrthancConfig {
+            dicomweb_base_url: Url::parse("https://orthanc.internal/dicom-web/").unwrap(),
+            username: "placeholder-user".into(),
+            password: "placeholder-password".into(),
+        };
+        let client = OrthancDicomwebClient::new(
+            &config,
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            1024,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            client.resolve_bulk_data_uri(
+                "https://attacker@orthanc.internal/dicom-web/studies/1.2.3/bulkdata"
+            ),
+            Err(PacsError::InvalidResponse)
+        ));
+        assert!(matches!(
+            client.resolve_bulk_data_uri("https://orthanc.internal/private/studies/1.2.3"),
+            Err(PacsError::InvalidResponse)
+        ));
     }
 }
