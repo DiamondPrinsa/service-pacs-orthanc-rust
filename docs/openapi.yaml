@@ -346,9 +346,12 @@ components:
         nextOffset: { type: [integer, 'null'] }
     StudySummary:
       type: object
-      required: [studyInstanceUid, studyDate, accessionNumber, modalitiesInStudy, studyDescription, numberOfSeries, numberOfInstances]
+      required: [studyInstanceUid, patientName, patientBirthDate, patientSex, studyDate, accessionNumber, modalitiesInStudy, studyDescription, numberOfSeries, numberOfInstances]
       properties:
         studyInstanceUid: { $ref: '#/components/schemas/DicomUid' }
+        patientName: { type: [string, 'null'], description: PatientName (0010,0010), using the first available DICOM Person Name representation. }
+        patientBirthDate: { type: [string, 'null'], description: PatientBirthDate (0010,0030), returned in the original DICOM value format. }
+        patientSex: { type: [string, 'null'], description: PatientSex (0010,0040). }
         studyDate: { type: [string, 'null'] }
         accessionNumber: { type: [string, 'null'] }
         modalitiesInStudy: { type: array, items: { type: string } }

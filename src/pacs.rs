@@ -67,6 +67,20 @@ impl DicomJsonRecord {
             .map(ToOwned::to_owned)
     }
 
+    pub fn first_person_name(&self, tag: &str) -> Option<String> {
+        let value = self.0.get(tag)?.values.as_ref()?.first()?;
+        let representations = value.as_object()?;
+        ["Alphabetic", "Ideographic", "Phonetic"]
+            .iter()
+            .find_map(|key| {
+                representations
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+            })
+            .map(ToOwned::to_owned)
+    }
+
     pub fn strings(&self, tag: &str) -> Vec<String> {
         self.0
             .get(tag)
@@ -168,6 +182,9 @@ impl OrthancDicomwebClient {
             &mut params,
             &[
                 "StudyInstanceUID",
+                "PatientName",
+                "PatientBirthDate",
+                "PatientSex",
                 "StudyDate",
                 "AccessionNumber",
                 "ModalitiesInStudy",
@@ -191,6 +208,9 @@ impl OrthancDicomwebClient {
                 ("limit".into(), "2".into()),
                 ("offset".into(), "0".into()),
                 ("includefield".into(), "StudyInstanceUID".into()),
+                ("includefield".into(), "PatientName".into()),
+                ("includefield".into(), "PatientBirthDate".into()),
+                ("includefield".into(), "PatientSex".into()),
                 ("includefield".into(), "StudyDate".into()),
                 ("includefield".into(), "AccessionNumber".into()),
                 ("includefield".into(), "ModalitiesInStudy".into()),

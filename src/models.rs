@@ -36,6 +36,9 @@ impl Pagination {
 #[serde(rename_all = "camelCase")]
 pub struct StudySummary {
     pub study_instance_uid: String,
+    pub patient_name: Option<String>,
+    pub patient_birth_date: Option<String>,
+    pub patient_sex: Option<String>,
     pub study_date: Option<String>,
     pub accession_number: Option<String>,
     pub modalities_in_study: Vec<String>,
@@ -84,6 +87,9 @@ impl StudySummary {
     pub(crate) fn from_dicom_json(item: &DicomJsonRecord) -> Option<Self> {
         Some(Self {
             study_instance_uid: item.first_string("0020000D")?,
+            patient_name: item.first_person_name("00100010"),
+            patient_birth_date: item.first_string("00100030"),
+            patient_sex: item.first_string("00100040"),
             study_date: item.first_string("00080020"),
             accession_number: item.first_string("00080050"),
             modalities_in_study: item.strings("00080061"),
