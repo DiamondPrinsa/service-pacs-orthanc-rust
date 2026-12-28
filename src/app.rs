@@ -69,6 +69,14 @@ pub(crate) fn router_with_authorizer(
             "/api/v1/studies/{study_uid}/series/{series_uid}/instances/{instance_uid}/metadata",
             axum::routing::get(handlers::instance_metadata),
         )
+        .route(
+            "/api/v1/studies/{study_uid}/series/{series_uid}/instances/{instance_uid}",
+            axum::routing::get(handlers::retrieve_instance),
+        )
+        .route(
+            "/api/v1/studies/{study_uid}/series/{series_uid}/instances/{instance_uid}/content",
+            axum::routing::get(handlers::retrieve_encapsulated_content),
+        )
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             http::StatusCode::REQUEST_TIMEOUT,
             config.request_timeout,
@@ -82,7 +90,11 @@ pub(crate) fn router_with_authorizer(
 mod integration_tests {
     use std::{
         collections::HashMap,
-        sync::{Arc, Mutex},
+        convert::Infallible,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use axum::{
@@ -106,6 +118,56 @@ mod integration_tests {
         status: StatusCode,
         body: String,
         requests: Arc<Mutex<Vec<Uri>>>,
+    }
+
+    #[derive(Clone)]
+    struct StreamMockState {
+        metadata_body: String,
+        bulk_status: StatusCode,
+        bulk_body: String,
+        bulk_content_type: String,
+        dicom_status: StatusCode,
+        dicom_body: String,
+        dicom_content_type: String,
+        requests: Arc<Mutex<Vec<(Uri, String)>>>,
+    }
+
+    async fn mock_streaming_wado(
+        axum::extract::State(state): axum::extract::State<StreamMockState>,
+        request: Request<Body>,
+    ) -> axum::response::Response {
+        let uri = request.uri().clone();
+        let accept = request
+            .headers()
+            .get("accept")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        state
+            .requests
+            .lock()
+            .unwrap()
+            .push((uri.clone(), accept.clone()));
+        let (status, content_type, body) = if uri.path().ends_with("/metadata") {
+            (
+                StatusCode::OK,
+                "application/dicom+json".to_owned(),
+                state.metadata_body,
+            )
+        } else if accept.contains("application/dicom\"") {
+            (
+                state.dicom_status,
+                state.dicom_content_type,
+                state.dicom_body,
+            )
+        } else {
+            (state.bulk_status, state.bulk_content_type, state.bulk_body)
+        };
+        axum::response::Response::builder()
+            .status(status)
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap()
     }
 
     async fn mock_qido(
@@ -150,6 +212,45 @@ mod integration_tests {
             axum::serve(listener, mock).await.unwrap();
         });
         (format!("http://{address}/dicom-web/"), requests)
+    }
+
+    async fn setup_stream_mock(
+        encapsulated_mime: &str,
+        bulk_body: &str,
+        dicom_status: StatusCode,
+    ) -> (String, Arc<Mutex<Vec<(Uri, String)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base_url = format!("http://{address}/dicom-web/");
+        let bulk_path = "/dicom-web/studies/1.2.3/series/1.2.4/instances/1.2.5/bulkdata/00420011";
+        let metadata_body = format!(
+            r#"[{{"00080018":{{"vr":"UI","Value":["1.2.5"]}},"00420011":{{"vr":"OB","BulkDataURI":"{base_url}studies/1.2.3/series/1.2.4/instances/1.2.5/bulkdata/00420011"}},"00420012":{{"vr":"LO","Value":["{encapsulated_mime}"]}}}}]"#
+        );
+        let boundary = "bulk-boundary";
+        let bulk_multipart = format!(
+            "--{boundary}\r\nContent-Type: {encapsulated_mime}\r\nContent-Location: {bulk_path}\r\n\r\n{bulk_body}\r\n--{boundary}--\r\n"
+        );
+        let state = StreamMockState {
+            metadata_body,
+            bulk_status: StatusCode::OK,
+            bulk_body: bulk_multipart,
+            bulk_content_type: format!(
+                "multipart/related; type=\"application/octet-stream\"; boundary={boundary}"
+            ),
+            dicom_status,
+            dicom_body: "--dcm-boundary\r\nContent-Type: application/dicom\r\n\r\nDICOM-ORIGINAL\r\n--dcm-boundary--\r\n".into(),
+            dicom_content_type:
+                "multipart/related; type=\"application/dicom\"; boundary=dcm-boundary".into(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let requests = state.requests.clone();
+        let mock = axum::Router::new()
+            .fallback(any(mock_streaming_wado))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        (base_url, requests)
     }
 
     fn config(base_url: String) -> AppConfig {
@@ -430,5 +531,208 @@ mod integration_tests {
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("\"items\":[]"));
         assert!(!text.contains("1.2.3"));
+    }
+
+    #[tokio::test]
+    async fn original_dicom_is_streamed_with_safe_headers_and_no_store() {
+        let (base_url, requests) =
+            setup_stream_mock("application/pdf", "%PDF-1.7", StatusCode::OK).await;
+        let app = router_with_authorizer(config(base_url), Arc::new(AllowAll)).unwrap();
+        let response = app
+            .oneshot(request(
+                "/api/v1/studies/1.2.3/series/1.2.4/instances/1.2.5",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/dicom");
+        assert_eq!(
+            response.headers()["content-disposition"],
+            "attachment; filename=\"instance-1.2.5.dcm\""
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store, private");
+        assert_eq!(response.headers()["pragma"], "no-cache");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(&body[..], b"DICOM-ORIGINAL");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1.contains("type=\"application/dicom\""));
+    }
+
+    #[tokio::test]
+    async fn encapsulated_pdf_and_jpeg_are_streamed_only_after_metadata_confirmation() {
+        for (mime_type, raw, extension) in [
+            ("application/pdf", "%PDF-1.7\nPDF-CONTENT", "pdf"),
+            ("image/jpeg", "\u{fffd}JPEG-CONTENT", "jpg"),
+        ] {
+            let (base_url, requests) = setup_stream_mock(mime_type, raw, StatusCode::OK).await;
+            let app = router_with_authorizer(config(base_url), Arc::new(AllowAll)).unwrap();
+            let response = app
+                .oneshot(request(
+                    "/api/v1/studies/1.2.3/series/1.2.4/instances/1.2.5/content",
+                    true,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], mime_type);
+            assert_eq!(
+                response.headers()["content-disposition"],
+                format!("attachment; filename=\"document-1.2.5.{extension}\"")
+            );
+            assert_eq!(response.headers()["cache-control"], "no-store, private");
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(body, raw.as_bytes());
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].0.path().ends_with("/instances/1.2.5/metadata"));
+            assert_eq!(
+                requests[1].0.path(),
+                "/dicom-web/studies/1.2.3/series/1.2.4/instances/1.2.5/bulkdata/00420011"
+            );
+            assert!(requests[1].1.contains("application/octet-stream"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_encapsulated_type_is_rejected_before_bulk_retrieval() {
+        let (base_url, requests) =
+            setup_stream_mock("application/zip", "ZIP-CONTENT", StatusCode::OK).await;
+        let app = router_with_authorizer(config(base_url), Arc::new(AllowAll)).unwrap();
+        let response = app
+            .oneshot(request(
+                "/api/v1/studies/1.2.3/series/1.2.4/instances/1.2.5/content",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retrieval_upstream_failure_is_safe_and_authorization_precedes_wado() {
+        let (base_url, requests) = setup_stream_mock(
+            "application/pdf",
+            "%PDF-1.7",
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+        let app = router_with_authorizer(config(base_url), Arc::new(AllowAll)).unwrap();
+        let response = app
+            .oneshot(request(
+                "/api/v1/studies/1.2.3/series/1.2.4/instances/1.2.5",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(
+            !String::from_utf8(body.to_vec())
+                .unwrap()
+                .contains("DICOM-ORIGINAL")
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        let (base_url, requests) =
+            setup_stream_mock("application/pdf", "%PDF-1.7", StatusCode::OK).await;
+        let app = router_with_authorizer(config(base_url), Arc::new(DenyAllAuthorizer)).unwrap();
+        let response = app
+            .oneshot(request(
+                "/api/v1/studies/1.2.3/series/1.2.4/instances/1.2.5",
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_uid_is_rejected_before_wado_request() {
+        let (base_url, requests) =
+            setup_stream_mock("application/pdf", "%PDF-1.7", StatusCode::OK).await;
+        let app = router_with_authorizer(config(base_url), Arc::new(AllowAll)).unwrap();
+        let response = app
+            .oneshot(request(
+                "/api/v1/studies/1.2.3/series/1.2.4/instances/1.02.5",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_client_stream_cancels_upstream_content_stream() {
+        struct DropSignal(Arc<AtomicBool>);
+
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let upstream_dropped = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let signal = upstream_dropped.clone();
+        let mock = axum::Router::new().fallback(move || {
+            let signal = signal.clone();
+            async move {
+                let body = Body::from_stream(async_stream::stream! {
+                    let _drop_signal = DropSignal(signal);
+                    let mut part = b"--cancel-boundary\r\nContent-Type: application/dicom\r\n\r\n".to_vec();
+                    part.extend(std::iter::repeat_n(b'D', 32 * 1024));
+                    yield Ok::<_, Infallible>(bytes::Bytes::from(part));
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    yield Ok::<_, Infallible>(bytes::Bytes::from_static(b"\r\n--cancel-boundary--\r\n"));
+                });
+                axum::response::Response::builder()
+                    .header("content-type", "multipart/related; type=\"application/dicom\"; boundary=cancel-boundary")
+                    .body(body)
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+
+        let app = router_with_authorizer(
+            config(format!("http://{address}/dicom-web/")),
+            Arc::new(AllowAll),
+        )
+        .unwrap();
+        let response = app
+            .oneshot(request(
+                "/api/v1/studies/1.2.3/series/1.2.4/instances/1.2.5",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut body_stream = response.into_body().into_data_stream();
+        let first_chunk = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            futures_util::StreamExt::next(&mut body_stream),
+        )
+        .await
+        .unwrap();
+        assert!(first_chunk.is_some());
+        drop(body_stream);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !upstream_dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the API response should drop the upstream response stream");
     }
 }

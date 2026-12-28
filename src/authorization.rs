@@ -8,6 +8,7 @@ pub enum Action {
     ReadStudy,
     ListSeries,
     ReadInstanceMetadata,
+    ReadInstanceContent,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -22,6 +23,11 @@ pub enum Resource {
         study_uid: String,
     },
     InstanceMetadata {
+        study_uid: String,
+        series_uid: String,
+        instance_uid: String,
+    },
+    InstanceContent {
         study_uid: String,
         series_uid: String,
         instance_uid: String,

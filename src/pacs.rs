@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ pub enum PacsError {
     ResponseTooLarge,
     InvalidResponse,
     Cancelled,
+    UnsupportedContentType,
 }
 
 #[derive(Clone, Default)]
@@ -50,6 +52,8 @@ pub struct DicomJsonElement {
     pub _value_representation: String,
     #[serde(rename = "Value", default)]
     pub values: Option<Vec<Value>>,
+    #[serde(rename = "BulkDataURI")]
+    pub bulk_data_uri: Option<String>,
 }
 
 impl DicomJsonRecord {
@@ -81,6 +85,24 @@ impl DicomJsonRecord {
             .and_then(|number| number.parse().ok())
             .or_else(|| value.as_u64().and_then(|number| u32::try_from(number).ok()))
     }
+
+    pub fn bulk_data_uri(&self, tag: &str) -> Option<&str> {
+        self.0.get(tag)?.bulk_data_uri.as_deref()
+    }
+
+    pub fn has_inline_or_bulk_value(&self, tag: &str) -> bool {
+        self.0
+            .get(tag)
+            .is_some_and(|element| element.bulk_data_uri.is_some() || element.values.is_some())
+    }
+}
+
+pub struct PacsStream {
+    pub response: reqwest::Response,
+    pub boundary: String,
+    pub expected_part_media_type: &'static str,
+    pub max_response_bytes: usize,
+    pub expected_content_location: Option<String>,
 }
 
 impl OrthancDicomwebClient {
@@ -235,6 +257,162 @@ impl OrthancDicomwebClient {
         .await
     }
 
+    /// Retrieve one DICOM instance using WADO-RS. The client unwraps the
+    /// standards-required multipart envelope while preserving the DICOM part.
+    pub async fn retrieve_instance(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        instance_uid: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<PacsStream, PacsError> {
+        let path = [
+            "studies",
+            study_uid,
+            "series",
+            series_uid,
+            "instances",
+            instance_uid,
+        ];
+        let response = self
+            .send_wado(
+                &path,
+                "multipart/related; type=\"application/dicom\"",
+                cancellation,
+            )
+            .await?;
+        let boundary = multipart_boundary(response.headers(), "application/dicom")?;
+        check_content_length(&response, self.max_response_bytes)?;
+        Ok(PacsStream {
+            response,
+            boundary,
+            expected_part_media_type: "application/dicom",
+            max_response_bytes: self.max_response_bytes,
+            expected_content_location: None,
+        })
+    }
+
+    /// Retrieve only an EncapsulatedDocument whose DICOM metadata declares a
+    /// supported PDF or JPEG MIME type. The BulkDataURI is constrained to the
+    /// configured DICOMweb origin and root before it is requested.
+    pub async fn retrieve_encapsulated_document(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        instance_uid: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(&'static str, PacsStream), PacsError> {
+        let metadata = self
+            .qido_json(
+                &[
+                    "studies",
+                    study_uid,
+                    "series",
+                    series_uid,
+                    "instances",
+                    instance_uid,
+                    "metadata",
+                ],
+                Vec::new(),
+                cancellation,
+            )
+            .await?;
+        let [record] = metadata.as_slice() else {
+            return Err(PacsError::InvalidResponse);
+        };
+        if record.first_string("00080018").as_deref() != Some(instance_uid)
+            || !record.has_inline_or_bulk_value("00420011")
+        {
+            return Err(PacsError::UnsupportedContentType);
+        }
+        let mime_type = record
+            .first_string("00420012")
+            .ok_or(PacsError::UnsupportedContentType)?;
+        let output_type = if mime_type.eq_ignore_ascii_case("application/pdf") {
+            "application/pdf"
+        } else if mime_type.eq_ignore_ascii_case("image/jpeg") {
+            "image/jpeg"
+        } else {
+            return Err(PacsError::UnsupportedContentType);
+        };
+        let bulk_data_uri = record
+            .bulk_data_uri("00420011")
+            .ok_or(PacsError::UnsupportedContentType)?;
+        let bulk_url = self.resolve_bulk_data_uri(bulk_data_uri)?;
+        let content_location = bulk_url.path().to_owned();
+        let response = self
+            .send_url(
+                bulk_url,
+                "multipart/related; type=\"application/octet-stream\"",
+                cancellation,
+            )
+            .await?;
+        let boundary = multipart_boundary(response.headers(), "application/octet-stream")?;
+        check_content_length(&response, self.max_response_bytes)?;
+        Ok((
+            output_type,
+            PacsStream {
+                response,
+                boundary,
+                expected_part_media_type: output_type,
+                max_response_bytes: self.max_response_bytes,
+                expected_content_location: Some(content_location),
+            },
+        ))
+    }
+
+    async fn send_wado(
+        &self,
+        path_segments: &[&str],
+        accept: &'static str,
+        cancellation: &CancellationToken,
+    ) -> Result<reqwest::Response, PacsError> {
+        self.send_url(self.make_url(path_segments, &[])?, accept, cancellation)
+            .await
+    }
+
+    async fn send_url(
+        &self,
+        url: Url,
+        accept: &'static str,
+        cancellation: &CancellationToken,
+    ) -> Result<reqwest::Response, PacsError> {
+        let request = self
+            .client
+            .get(url)
+            .basic_auth(&self.username, Some(&self.password))
+            .header(reqwest::header::ACCEPT, accept)
+            .timeout(self.timeout);
+        let response = tokio::select! {
+            _ = cancellation.cancelled() => return Err(PacsError::Cancelled),
+            response = request.send() => response.map_err(map_reqwest_error)?,
+        };
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(PacsError::UpstreamUnavailable)
+        }
+    }
+
+    fn resolve_bulk_data_uri(&self, bulk_data_uri: &str) -> Result<Url, PacsError> {
+        let url = match Url::parse(bulk_data_uri) {
+            Ok(url) => url,
+            Err(_) => self
+                .base_url
+                .join(bulk_data_uri)
+                .map_err(|_| PacsError::InvalidResponse)?,
+        };
+        let root = self.base_url.path().trim_end_matches('/');
+        if url.origin() != self.base_url.origin()
+            || !(url.path() == root || url.path().starts_with(&format!("{root}/")))
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(PacsError::InvalidResponse);
+        }
+        Ok(url)
+    }
+
     async fn qido_json(
         &self,
         path_segments: &[&str],
@@ -300,6 +478,40 @@ impl OrthancDicomwebClient {
                 .extend_pairs(params.iter().map(|(k, v)| (k, v)));
         }
         Ok(url)
+    }
+}
+
+fn multipart_boundary(headers: &HeaderMap, expected_type: &str) -> Result<String, PacsError> {
+    let content_type = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(PacsError::InvalidResponse)?
+        .parse::<mime::Mime>()
+        .map_err(|_| PacsError::InvalidResponse)?;
+    if content_type.essence_str() != "multipart/related"
+        || content_type
+            .get_param("type")
+            .is_none_or(|value| !value.as_str().eq_ignore_ascii_case(expected_type))
+    {
+        return Err(PacsError::UnsupportedContentType);
+    }
+    content_type
+        .get_param("boundary")
+        .map(|value| value.as_str().to_owned())
+        .ok_or(PacsError::InvalidResponse)
+}
+
+fn check_content_length(
+    response: &reqwest::Response,
+    max_response_bytes: usize,
+) -> Result<(), PacsError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_response_bytes as u64)
+    {
+        Err(PacsError::ResponseTooLarge)
+    } else {
+        Ok(())
     }
 }
 

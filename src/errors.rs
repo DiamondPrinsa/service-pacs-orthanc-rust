@@ -91,6 +91,11 @@ impl ApiError {
                 "request_cancelled",
                 "The PACS request was cancelled.",
             ),
+            PacsError::UnsupportedContentType => Self::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_content_type",
+                "The requested encapsulated content type is not supported.",
+            ),
         }
     }
 

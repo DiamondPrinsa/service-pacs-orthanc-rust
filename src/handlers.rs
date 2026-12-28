@@ -1,13 +1,14 @@
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap, pin::Pin, time::Instant};
 
 use axum::{
     Json,
     body::Body,
     extract::{Extension, Path, RawQuery, Request, State},
-    http::{HeaderValue, StatusCode},
+    http::{HeaderValue, StatusCode, header},
     middleware::Next,
     response::Response,
 };
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -18,7 +19,7 @@ use crate::{
     authorization::{Action, Resource},
     errors::ApiError,
     models::{InstanceMetadata, Page, Pagination, SeriesSummary, StudySummary},
-    pacs::{DicomJsonRecord, PacsError, StudyQuery},
+    pacs::{DicomJsonRecord, PacsError, PacsStream, StudyQuery},
 };
 
 #[derive(Serialize)]
@@ -264,6 +265,188 @@ pub async fn instance_metadata(
     exactly_one(results, |item| {
         InstanceMetadata::from_dicom_json(item, study_uid, series_uid)
     })
+}
+
+pub async fn retrieve_instance(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    Path((study_uid, series_uid, instance_uid)): Path<(String, String, String)>,
+    Extension(cancellation): Extension<CancellationToken>,
+    Extension(request_id): Extension<RequestId>,
+) -> Result<Response, ApiError> {
+    validate_instance_uids(&study_uid, &series_uid, &instance_uid)?;
+    let principal = principal.as_ref().map(|value| &value.0);
+    if !state.authorizer.is_allowed(
+        principal,
+        Action::ReadInstanceContent,
+        &Resource::InstanceContent {
+            study_uid: study_uid.clone(),
+            series_uid: series_uid.clone(),
+            instance_uid: instance_uid.clone(),
+        },
+    ) {
+        return Err(forbidden(principal, request_id));
+    }
+    let stream = pacs(&state)?
+        .retrieve_instance(&study_uid, &series_uid, &instance_uid, &cancellation)
+        .await
+        .map_err(ApiError::upstream)?;
+    streamed_content_response(
+        stream,
+        "application/dicom",
+        &format!("instance-{instance_uid}.dcm"),
+    )
+}
+
+pub async fn retrieve_encapsulated_content(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    Path((study_uid, series_uid, instance_uid)): Path<(String, String, String)>,
+    Extension(cancellation): Extension<CancellationToken>,
+    Extension(request_id): Extension<RequestId>,
+) -> Result<Response, ApiError> {
+    validate_instance_uids(&study_uid, &series_uid, &instance_uid)?;
+    let principal = principal.as_ref().map(|value| &value.0);
+    if !state.authorizer.is_allowed(
+        principal,
+        Action::ReadInstanceContent,
+        &Resource::InstanceContent {
+            study_uid: study_uid.clone(),
+            series_uid: series_uid.clone(),
+            instance_uid: instance_uid.clone(),
+        },
+    ) {
+        return Err(forbidden(principal, request_id));
+    }
+    let (media_type, stream) = pacs(&state)?
+        .retrieve_encapsulated_document(&study_uid, &series_uid, &instance_uid, &cancellation)
+        .await
+        .map_err(ApiError::upstream)?;
+    let extension = if media_type == "application/pdf" {
+        "pdf"
+    } else {
+        "jpg"
+    };
+    streamed_content_response(
+        stream,
+        media_type,
+        &format!("document-{instance_uid}.{extension}"),
+    )
+}
+
+fn validate_instance_uids(
+    study_uid: &str,
+    series_uid: &str,
+    instance_uid: &str,
+) -> Result<(), ApiError> {
+    for uid in [study_uid, series_uid, instance_uid] {
+        validate_uid(uid).map_err(|_| ApiError::bad_request())?;
+    }
+    Ok(())
+}
+
+fn streamed_content_response(
+    stream: PacsStream,
+    media_type: &'static str,
+    filename: &str,
+) -> Result<Response, ApiError> {
+    let body = stream_multipart_part(stream);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, media_type)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .header(header::CACHE_CONTROL, "no-store, private")
+        .header(header::PRAGMA, "no-cache")
+        .header("x-content-type-options", "nosniff")
+        .body(body)
+        .map_err(|_| ApiError::upstream(PacsError::InvalidResponse))
+}
+
+fn stream_multipart_part(stream: PacsStream) -> Body {
+    let boundary = stream.boundary;
+    let expected_media_type = stream.expected_part_media_type;
+    let expected_location = stream.expected_content_location;
+    let max_response_bytes = stream.max_response_bytes;
+    let mut upstream = stream.response.bytes_stream();
+
+    let bounded_upstream: Pin<Box<dyn Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>> =
+        Box::pin(async_stream::try_stream! {
+            let mut total_bytes = 0_usize;
+            while let Some(chunk) = upstream.next().await {
+                let chunk = chunk.map_err(|_| std::io::Error::other("PACS stream failed"))?;
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > max_response_bytes {
+                    Err(std::io::Error::other("PACS stream exceeded configured size limit"))?;
+                }
+                yield chunk;
+            }
+        });
+
+    let document_stream: Pin<Box<dyn Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>> =
+        Box::pin(async_stream::try_stream! {
+            let mut multipart = multer::Multipart::new(bounded_upstream, boundary);
+            let mut matched_parts = 0_u8;
+            while let Some(mut field) = multipart
+                .next_field()
+                .await
+                .map_err(|_| std::io::Error::other("Invalid PACS multipart response"))?
+            {
+                let part_type = field
+                    .content_type()
+                    .map(|value| value.essence_str().to_owned());
+                let location_matches = expected_location.as_ref().is_none_or(|expected| {
+                    field
+                        .headers()
+                        .get("content-location")
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|location| {
+                            content_location_path(location).as_deref() == Some(expected.as_str())
+                        })
+                });
+                let matches_expected = part_type
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(expected_media_type))
+                    && location_matches;
+                if matches_expected {
+                    matched_parts = matched_parts.saturating_add(1);
+                    if matched_parts > 1 {
+                        Err(std::io::Error::other("Unexpected duplicate PACS multipart part"))?;
+                    }
+                    while let Some(chunk) = field
+                        .chunk()
+                        .await
+                        .map_err(|_| std::io::Error::other("PACS content stream failed"))?
+                    {
+                        yield chunk;
+                    }
+                } else {
+                    while field
+                        .chunk()
+                        .await
+                        .map_err(|_| std::io::Error::other("PACS multipart stream failed"))?
+                        .is_some()
+                    {}
+                }
+            }
+            if matched_parts != 1 {
+                Err(std::io::Error::other("Expected PACS content part was not present"))?;
+            }
+        });
+
+    Body::from_stream(document_stream)
+}
+
+fn content_location_path(location: &str) -> Option<String> {
+    if let Ok(url) = url::Url::parse(location) {
+        Some(url.path().to_owned())
+    } else if location.starts_with('/') {
+        Some(location.to_owned())
+    } else {
+        None
+    }
 }
 
 pub async fn request_context(request: Request<Body>, next: Next) -> Response {
