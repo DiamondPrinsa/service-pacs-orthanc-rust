@@ -1,7 +1,24 @@
 //! Identity boundary for a future trusted authentication integration.
 //!
-//! No request headers are interpreted as identity in this milestone. A trusted
-//! authentication middleware may attach `AuthenticatedPrincipal` later.
+//! Production request headers are not interpreted as identity. A verified
+//! identity middleware may attach `AuthenticatedPrincipal`; local development
+//! also has an explicitly gated static bearer-token adapter.
+
+#[derive(Clone)]
+pub struct DevelopmentAuthConfig {
+    pub token: String,
+    pub subject: String,
+}
+
+impl std::fmt::Debug for DevelopmentAuthConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DevelopmentAuthConfig")
+            .field("token", &"[REDACTED]")
+            .field("subject", &self.subject)
+            .finish()
+    }
+}
 
 #[derive(Clone)]
 pub struct AuthenticatedPrincipal {
