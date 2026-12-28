@@ -277,6 +277,38 @@ impl OrthancDicomwebClient {
         .await
     }
 
+    pub async fn list_instances(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        limit: usize,
+        offset: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<DicomJsonRecord>, PacsError> {
+        let mut params = vec![
+            ("limit".to_owned(), limit.to_string()),
+            ("offset".to_owned(), offset.to_string()),
+        ];
+        add_fields(
+            &mut params,
+            &[
+                "SOPInstanceUID",
+                "SOPClassUID",
+                "Modality",
+                "InstanceNumber",
+                "Rows",
+                "Columns",
+                "NumberOfFrames",
+            ],
+        );
+        self.qido_json(
+            &["studies", study_uid, "series", series_uid, "instances"],
+            params,
+            cancellation,
+        )
+        .await
+    }
+
     /// Retrieve one DICOM instance using WADO-RS. The client unwraps the
     /// standards-required multipart envelope while preserving the DICOM part.
     pub async fn retrieve_instance(
@@ -359,7 +391,6 @@ impl OrthancDicomwebClient {
             .bulk_data_uri("00420011")
             .ok_or(PacsError::UnsupportedContentType)?;
         let bulk_url = self.resolve_bulk_data_uri(bulk_data_uri)?;
-        let content_location = bulk_url.path().to_owned();
         let response = self
             .send_url(
                 bulk_url,
@@ -374,9 +405,14 @@ impl OrthancDicomwebClient {
             PacsStream {
                 response,
                 boundary,
-                expected_part_media_type: output_type,
+                // Orthanc serves EncapsulatedDocument bulk data as an
+                // application/octet-stream part. The DICOM metadata above
+                // supplies the verified PDF/JPEG type used by our response.
+                expected_part_media_type: "application/octet-stream",
                 max_response_bytes: self.max_response_bytes,
-                expected_content_location: Some(content_location),
+                // Orthanc does not consistently include Content-Location on
+                // its bulk data part; the URI was already origin/root checked.
+                expected_content_location: None,
             },
         ))
     }

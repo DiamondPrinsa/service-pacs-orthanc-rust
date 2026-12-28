@@ -7,6 +7,7 @@ pub enum Action {
     SearchStudies,
     ReadStudy,
     ListSeries,
+    ListInstances,
     ReadInstanceMetadata,
     ReadInstanceContent,
 }
@@ -21,6 +22,10 @@ pub enum Resource {
     },
     Series {
         study_uid: String,
+    },
+    InstancesInSeries {
+        study_uid: String,
+        series_uid: String,
     },
     InstanceMetadata {
         study_uid: String,
@@ -54,6 +59,46 @@ impl Authorizer for DenyAllAuthorizer {
         _action: Action,
         _resource: &Resource,
     ) -> bool {
-        true
+        false
+    }
+}
+
+/// Local-only development policy. The router enables this only when a static
+/// development token is configured and the API binds to a loopback address.
+#[derive(Clone)]
+pub struct StaticDevelopmentAuthorizer {
+    subject: String,
+}
+
+impl StaticDevelopmentAuthorizer {
+    pub fn new(subject: String) -> Self {
+        Self { subject }
+    }
+}
+
+impl Authorizer for StaticDevelopmentAuthorizer {
+    fn is_allowed(
+        &self,
+        principal: Option<&AuthenticatedPrincipal>,
+        action: Action,
+        resource: &Resource,
+    ) -> bool {
+        let authenticated = principal.is_some_and(|value| value.subject == self.subject);
+        let valid_pair = matches!(
+            (action, resource),
+            (Action::SearchStudies, Resource::StudySearch { .. })
+                | (Action::ReadStudy, Resource::Study { .. })
+                | (Action::ListSeries, Resource::Series { .. })
+                | (Action::ListInstances, Resource::InstancesInSeries { .. })
+                | (
+                    Action::ReadInstanceMetadata,
+                    Resource::InstanceMetadata { .. }
+                )
+                | (
+                    Action::ReadInstanceContent,
+                    Resource::InstanceContent { .. }
+                )
+        );
+        authenticated && valid_pair
     }
 }

@@ -15,12 +15,49 @@ use uuid::Uuid;
 
 use crate::{
     app::AppState,
-    auth::AuthenticatedPrincipal,
+    auth::{AuthenticatedPrincipal, DevelopmentAuthConfig},
     authorization::{Action, Resource},
     errors::ApiError,
-    models::{InstanceMetadata, Page, Pagination, SeriesSummary, StudySummary},
+    models::{InstanceMetadata, InstanceSummary, Page, Pagination, SeriesSummary, StudySummary},
     pacs::{DicomJsonRecord, PacsError, PacsStream, StudyQuery},
 };
+
+/// Attach a local development principal only when the configured static
+/// development bearer token matches. Production has no such configuration.
+pub(crate) async fn development_auth(
+    State(config): State<Option<DevelopmentAuthConfig>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if let Some(config) = config {
+        let provided = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        if provided.is_some_and(|value| development_token_matches(&config.token, value)) {
+            request.extensions_mut().insert(AuthenticatedPrincipal {
+                subject: config.subject,
+            });
+        }
+    }
+    next.run(request).await
+}
+
+fn development_token_matches(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    if expected.len() != provided.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(provided)
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        })
+        == 0
+}
 
 #[derive(Serialize)]
 pub(crate) struct StatusResponse {
@@ -228,6 +265,54 @@ pub async fn list_series(
     let items = upstream
         .iter()
         .map(SeriesSummary::from_dicom_json)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ApiError::upstream(PacsError::InvalidResponse))?;
+    Ok(Json(Page {
+        pagination: Pagination::new(paging.limit, paging.offset, items.len(), upstream_returned),
+        items,
+    }))
+}
+
+pub async fn list_instances(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
+    Path((study_uid, series_uid)): Path<(String, String)>,
+    RawQuery(raw_query): RawQuery,
+    Extension(cancellation): Extension<CancellationToken>,
+    Extension(request_id): Extension<RequestId>,
+) -> Result<Json<Page<InstanceSummary>>, ApiError> {
+    validate_uid(&study_uid).map_err(|_| ApiError::bad_request())?;
+    validate_uid(&series_uid).map_err(|_| ApiError::bad_request())?;
+    let paging = parse_pagination(
+        raw_query.as_deref(),
+        state.max_page_size,
+        state.max_page_offset,
+    )?;
+    let principal = principal.as_ref().map(|value| &value.0);
+    if !state.authorizer.is_allowed(
+        principal,
+        Action::ListInstances,
+        &Resource::InstancesInSeries {
+            study_uid: study_uid.clone(),
+            series_uid: series_uid.clone(),
+        },
+    ) {
+        return Err(forbidden(principal, request_id));
+    }
+    let upstream = pacs(&state)?
+        .list_instances(
+            &study_uid,
+            &series_uid,
+            paging.limit,
+            paging.offset,
+            &cancellation,
+        )
+        .await
+        .map_err(ApiError::upstream)?;
+    let upstream_returned = upstream.len();
+    let items = upstream
+        .iter()
+        .map(InstanceSummary::from_dicom_json)
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| ApiError::upstream(PacsError::InvalidResponse))?;
     Ok(Json(Page {

@@ -4,7 +4,8 @@ use axum::{Router, middleware};
 use tower_http::cors::CorsLayer;
 
 use crate::{
-    authorization::{Authorizer, DenyAllAuthorizer},
+    auth::DevelopmentAuthConfig,
+    authorization::{Authorizer, DenyAllAuthorizer, StaticDevelopmentAuthorizer},
     config::AppConfig,
     handlers,
     pacs::OrthancDicomwebClient,
@@ -16,10 +17,15 @@ pub(crate) struct AppState {
     pub(crate) authorizer: Arc<dyn Authorizer>,
     pub(crate) max_page_size: usize,
     pub(crate) max_page_offset: usize,
+    pub(crate) development_auth: Option<DevelopmentAuthConfig>,
 }
 
 pub fn router(config: AppConfig) -> Result<Router, reqwest::Error> {
-    router_with_authorizer(config, Arc::new(DenyAllAuthorizer))
+    let authorizer: Arc<dyn Authorizer> = match config.development_auth.as_ref() {
+        Some(dev_auth) => Arc::new(StaticDevelopmentAuthorizer::new(dev_auth.subject.clone())),
+        None => Arc::new(DenyAllAuthorizer),
+    };
+    router_with_authorizer(config, authorizer)
 }
 
 pub(crate) fn router_with_authorizer(
@@ -40,11 +46,13 @@ pub(crate) fn router_with_authorizer(
         authorizer,
         max_page_size: config.max_page_size,
         max_page_offset: config.max_page_offset,
+        development_auth: config.development_auth,
     };
     let cors = CorsLayer::new()
         .allow_origin(config.allowed_cors_origins)
         .allow_methods([http::Method::GET])
         .allow_headers([
+            http::header::AUTHORIZATION,
             http::header::CONTENT_TYPE,
             http::HeaderName::from_static("x-request-id"),
         ])
@@ -66,6 +74,10 @@ pub(crate) fn router_with_authorizer(
             axum::routing::get(handlers::list_series),
         )
         .route(
+            "/api/v1/studies/{study_uid}/series/{series_uid}/instances",
+            axum::routing::get(handlers::list_instances),
+        )
+        .route(
             "/api/v1/studies/{study_uid}/series/{series_uid}/instances/{instance_uid}/metadata",
             axum::routing::get(handlers::instance_metadata),
         )
@@ -83,6 +95,10 @@ pub(crate) fn router_with_authorizer(
         ))
         .layer(cors)
         .layer(middleware::from_fn(handlers::request_context))
+        .layer(middleware::from_fn_with_state(
+            state.development_auth.clone(),
+            handlers::development_auth,
+        ))
         .with_state(state))
 }
 
@@ -106,7 +122,7 @@ mod integration_tests {
     use tower::ServiceExt;
 
     use crate::{
-        auth::AuthenticatedPrincipal,
+        auth::{AuthenticatedPrincipal, DevelopmentAuthConfig},
         authorization::{Action, Authorizer, Resource},
         config::AppConfig,
     };
@@ -222,13 +238,12 @@ mod integration_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let base_url = format!("http://{address}/dicom-web/");
-        let bulk_path = "/dicom-web/studies/1.2.3/series/1.2.4/instances/1.2.5/bulkdata/00420011";
         let metadata_body = format!(
             r#"[{{"00080018":{{"vr":"UI","Value":["1.2.5"]}},"00420011":{{"vr":"OB","BulkDataURI":"{base_url}studies/1.2.3/series/1.2.4/instances/1.2.5/bulkdata/00420011"}},"00420012":{{"vr":"LO","Value":["{encapsulated_mime}"]}}}}]"#
         );
         let boundary = "bulk-boundary";
         let bulk_multipart = format!(
-            "--{boundary}\r\nContent-Type: {encapsulated_mime}\r\nContent-Location: {bulk_path}\r\n\r\n{bulk_body}\r\n--{boundary}--\r\n"
+            "--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n{bulk_body}\r\n--{boundary}--\r\n"
         );
         let state = StreamMockState {
             metadata_body,
@@ -363,6 +378,37 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn series_instance_list_is_paginated_and_exposes_only_allowlisted_fields() {
+        let body = r#"[{"00080018":{"vr":"UI","Value":["1.2.5"]},"00080016":{"vr":"UI","Value":["1.2.840.10008.5.1.4.1.1.2"]},"00080060":{"vr":"CS","Value":["CT"]},"00200013":{"vr":"IS","Value":[3]},"00280010":{"vr":"US","Value":[512]},"00280011":{"vr":"US","Value":[384]},"00280008":{"vr":"IS","Value":[1]},"00100010":{"vr":"PN","Value":["MUST NOT LEAK"]}}]"#;
+        let (base_url, requests) = setup_mock(StatusCode::OK, body).await;
+        let app = router_with_authorizer(config(base_url), Arc::new(AllowAll)).unwrap();
+        let response = app
+            .oneshot(request(
+                "/api/v1/studies/1.2.3/series/1.2.4/instances?limit=1&offset=0",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("\"sopInstanceUid\":\"1.2.5\""));
+        assert!(text.contains("\"modality\":\"CT\""));
+        assert!(text.contains("\"instanceNumber\":3"));
+        assert!(text.contains("\"rows\":512"));
+        assert!(text.contains("\"columns\":384"));
+        assert!(text.contains("\"nextOffset\":1"));
+        assert!(!text.contains("MUST NOT LEAK"));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let uri = requests[0].to_string();
+        assert!(uri.contains("/studies/1.2.3/series/1.2.4/instances"));
+        assert!(uri.contains("limit=1"));
+        assert!(uri.contains("offset=0"));
+        assert!(uri.contains("SOPInstanceUID"));
+    }
+
+    #[tokio::test]
     async fn invalid_pagination_is_rejected_before_calling_orthanc() {
         let (base_url, requests) = setup_mock(StatusCode::OK, "[]").await;
         let app = router_with_authorizer(config(base_url), Arc::new(AllowAll)).unwrap();
@@ -439,6 +485,62 @@ mod integration_tests {
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.contains("authenticated caller does not have permission"));
+
+        let (base_url, requests) = setup_mock(StatusCode::OK, "[]").await;
+        let app = router_with_authorizer(config(base_url), Arc::new(DenyAllAuthorizer)).unwrap();
+        let response = app
+            .oneshot(request(
+                "/api/v1/studies/1.2.3/series/1.2.4/instances",
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn static_development_token_is_required_for_local_preview_access() {
+        let (base_url, requests) = setup_mock(StatusCode::OK, "[]").await;
+        let mut config = config(base_url);
+        config
+            .allowed_cors_origins
+            .push("http://localhost:4200".parse().unwrap());
+        config.development_auth = Some(DevelopmentAuthConfig {
+            token: "development-token-that-is-long-enough-123456".into(),
+            subject: "local-preview-developer".into(),
+        });
+        let app = router(config).unwrap();
+
+        let denied = app
+            .clone()
+            .oneshot(request("/api/v1/studies?limit=1", false))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(requests.lock().unwrap().is_empty());
+
+        let mut authorized = request("/api/v1/studies?limit=1", false);
+        authorized.headers_mut().insert(
+            http::header::AUTHORIZATION,
+            "Bearer development-token-that-is-long-enough-123456"
+                .parse()
+                .unwrap(),
+        );
+        authorized.headers_mut().insert(
+            http::header::ORIGIN,
+            "http://localhost:4200".parse().unwrap(),
+        );
+        let response = app.oneshot(authorized).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .unwrap(),
+            "http://localhost:4200"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

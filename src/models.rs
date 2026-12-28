@@ -59,6 +59,18 @@ pub struct SeriesSummary {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InstanceSummary {
+    pub sop_instance_uid: String,
+    pub sop_class_uid: Option<String>,
+    pub modality: Option<String>,
+    pub instance_number: Option<u32>,
+    pub rows: Option<u32>,
+    pub columns: Option<u32>,
+    pub number_of_frames: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InstanceMetadata {
     pub study_instance_uid: String,
     pub series_instance_uid: String,
@@ -108,6 +120,20 @@ impl SeriesSummary {
             series_description: item.first_string("0008103E"),
             series_number: item.first_u32("00200011"),
             number_of_instances: item.first_u32("00201209"),
+        })
+    }
+}
+
+impl InstanceSummary {
+    pub(crate) fn from_dicom_json(item: &DicomJsonRecord) -> Option<Self> {
+        Some(Self {
+            sop_instance_uid: item.first_string("00080018")?,
+            sop_class_uid: item.first_string("00080016"),
+            modality: item.first_string("00080060"),
+            instance_number: item.first_u32("00200013"),
+            rows: item.first_u32("00280010"),
+            columns: item.first_u32("00280011"),
+            number_of_frames: item.first_u32("00280008"),
         })
     }
 }
