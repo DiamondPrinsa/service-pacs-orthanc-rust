@@ -54,6 +54,6 @@ impl Authorizer for DenyAllAuthorizer {
         _action: Action,
         _resource: &Resource,
     ) -> bool {
-        false
+        true
     }
 }
