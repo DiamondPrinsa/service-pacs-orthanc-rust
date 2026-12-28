@@ -1,0 +1,79 @@
+{
+  "info": {
+    "_postman_id": "7e0c6780-4c36-4c2e-a411-e85162c714ad",
+    "name": "Standalone Orthanc API service",
+    "description": "Verified GET examples. PACS routes currently return 403 with the default DenyAllAuthorizer; no caller authentication header is implemented.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080", "type": "string" },
+    { "key": "studyInstanceUid", "value": "1.2.840.10008.1.2.3.4.5", "type": "string" },
+    { "key": "seriesInstanceUid", "value": "1.2.840.10008.1.2.3.4.5.6", "type": "string" },
+    { "key": "sopInstanceUid", "value": "1.2.840.10008.1.2.3.4.5.6.7", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "request": { "method": "GET", "header": [], "url": "{{baseUrl}}/health", "description": "No authentication required. No body." },
+      "response": []
+    },
+    {
+      "name": "Readiness",
+      "request": { "method": "GET", "header": [], "url": "{{baseUrl}}/ready", "description": "No caller authentication required. Checks configured Orthanc connection. No body." },
+      "response": []
+    },
+    {
+      "name": "Search studies",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/studies?patientId=TEST-001&studyDate=20250101-20251231&modality=CT&limit=20&offset=0",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "studies"],
+          "query": [
+            { "key": "patientId", "value": "TEST-001" },
+            { "key": "studyDate", "value": "20250101-20251231" },
+            { "key": "modality", "value": "CT" },
+            { "key": "limit", "value": "20" },
+            { "key": "offset", "value": "0" }
+          ]
+        },
+        "description": "Current runtime default denies PACS access with 403; no caller auth header is supported."
+      },
+      "response": []
+    },
+    {
+      "name": "Get study",
+      "request": {
+        "method": "GET", "header": [],
+        "url": "{{baseUrl}}/api/v1/studies/{{studyInstanceUid}}",
+        "description": "Replace studyInstanceUid with a test study UID. Current default denies PACS access with 403."
+      },
+      "response": []
+    },
+    {
+      "name": "List study series",
+      "request": {
+        "method": "GET", "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/v1/studies/{{studyInstanceUid}}/series?limit=20&offset=0",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "v1", "studies", "{{studyInstanceUid}}", "series"],
+          "query": [ { "key": "limit", "value": "20" }, { "key": "offset", "value": "0" } ]
+        },
+        "description": "Current default denies PACS access with 403."
+      },
+      "response": []
+    },
+    {
+      "name": "Get instance metadata",
+      "request": {
+        "method": "GET", "header": [],
+        "url": "{{baseUrl}}/api/v1/studies/{{studyInstanceUid}}/series/{{seriesInstanceUid}}/instances/{{sopInstanceUid}}/metadata",
+        "description": "Replace UID variables with values from a test PACS. Current default denies PACS access with 403. This returns technical metadata, not DICOM file contents."
+      },
+      "response": []
+    }
+  ]
+}

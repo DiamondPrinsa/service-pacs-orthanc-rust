@@ -59,3 +59,5 @@ Study summaries include study UID, date, accession number, modalities, descripti
 ### Authorization integration status
 
 Every PACS endpoint calls the `Authorizer` interface before contacting Orthanc. The service's default `DenyAllAuthorizer` rejects every PACS operation, and no client-supplied header is treated as identity. A trusted authentication integration must attach an `AuthenticatedPrincipal`, and an organization-approved authorizer must make resource-level decisions before the service is exposed to callers. Study search additionally checks access to each returned study. The test router injects a test authorizer only for tests.
+
+For copyable Postman and curl examples, response shapes, validation limits, and the current authentication limitation, see [docs/postman-api-examples.md](docs/postman-api-examples.md). An importable collection is available at [docs/postman-api-collection.json](docs/postman-api-collection.json).
