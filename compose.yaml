@@ -1,8 +1,7 @@
 services:
-  pacs-api:
-    build:
-      context: .
-      dockerfile: Dockerfile
+  service-pacs-orthanc-api-rust:
+    image: service-pacs-orthanc-rust:1.0.0
+    pull_policy: never
     env_file:
       - .env
     environment:
