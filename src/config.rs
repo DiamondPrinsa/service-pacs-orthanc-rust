@@ -251,7 +251,9 @@ impl AppConfig {
             }
         };
 
-        let orthanc = orthanc_config(vars, environment);
+        let allow_http_orthanc_in_production =
+            parse_or_default(vars, "ORTHANC_ALLOW_HTTP_IN_PRODUCTION", false)?;
+        let orthanc = orthanc_config(vars, environment, allow_http_orthanc_in_production);
 
         Ok(Self {
             environment,
@@ -273,6 +275,7 @@ impl AppConfig {
 fn orthanc_config(
     vars: &HashMap<String, String>,
     environment: AppEnvironment,
+    allow_http_in_production: bool,
 ) -> Option<OrthancConfig> {
     let dicomweb_base_url = vars.get("ORTHANC_DICOMWEB_BASE_URL")?.parse::<Url>().ok()?;
     if !matches!(dicomweb_base_url.scheme(), "http" | "https")
@@ -281,7 +284,9 @@ fn orthanc_config(
         || dicomweb_base_url.password().is_some()
         || dicomweb_base_url.query().is_some()
         || dicomweb_base_url.fragment().is_some()
-        || (environment == AppEnvironment::Production && dicomweb_base_url.scheme() != "https")
+        || (environment == AppEnvironment::Production
+            && dicomweb_base_url.scheme() != "https"
+            && !allow_http_in_production)
     {
         return None;
     }

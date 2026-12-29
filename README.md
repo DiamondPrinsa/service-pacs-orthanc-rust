@@ -30,6 +30,7 @@ All variables are optional for process startup. The Orthanc URL and credentials 
 | `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, or `error` | No |
 | `API_BIND_ADDR` | `127.0.0.1:8080` | Socket address with numeric port from 0 to 65535 | No |
 | `ORTHANC_DICOMWEB_BASE_URL` | Required for readiness and PACS requests | Absolute `http` or `https` URL with a host; no user info, query, or fragment | Internal URL; treat as sensitive configuration |
+| `ORTHANC_ALLOW_HTTP_IN_PRODUCTION` | `false` | Boolean. Set `true` to permit an HTTP Orthanc URL when `APP_ENV=production` | No |
 | `ORTHANC_USERNAME` | Required for readiness and PACS requests | Non-empty string | Yes |
 | `ORTHANC_PASSWORD` | Required for readiness and PACS requests | Non-empty string | Yes |
 | `PACS_LOCAL_USERNAME` | Empty (PACS routes stay denied) | Shared local account username, up to 128 characters | Yes |
@@ -110,7 +111,7 @@ For production, inject every `ORTHANC_*` credential and other settings through t
 ## Network, proxy, TLS, and CORS guidance
 
 - Place the API and Orthanc on private, access-controlled networks. Permit API egress only to the configured Orthanc host and DICOMweb TLS port; permit inbound API traffic only from the trusted reverse proxy or approved callers. Orthanc must not be directly reachable from browsers or public networks.
-- Use HTTPS for Orthanc in production; configuration validation rejects an HTTP Orthanc URL in production mode. Install the issuing private CA in the container trust store when using an internal certificate authority. Do not disable certificate verification.
+- Use HTTPS for Orthanc in production. Set `ORTHANC_ALLOW_HTTP_IN_PRODUCTION=true` only when the deployment intentionally accepts plaintext Orthanc traffic on a private network; the flag permits HTTP to the configured host. Install the issuing private CA in the container trust store when using an internal certificate authority. Do not disable certificate verification for HTTPS.
 - Terminate public TLS at a maintained reverse proxy or load balancer. Forward only the required API paths and health/readiness paths, set request and idle timeouts compatible with bounded streaming, and preserve the API response headers. The proxy must not inject identity headers that this service treats as authentication: no trusted identity middleware is implemented here.
 - Keep the API on a private hospital network and restrict ingress to the Angular application or its reverse proxy. The shared account cannot provide per-user audit attribution.
 - Configure `ALLOWED_CORS_ORIGINS` with exact trusted `http(s)://host[:port]` origins. The default is empty. CORS is a browser policy, not authentication; it does not prevent non-browser clients from reaching an exposed API.
