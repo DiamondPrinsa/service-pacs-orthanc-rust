@@ -1,6 +1,6 @@
 services:
-  service-pacs-orthanc-api-rust:
-    image: service-pacs-orthanc-rust:1.0.0
+  pacs-api:
+    image: service-pacs-orthanc-rust:1.0
     pull_policy: never
     env_file:
       - .env
