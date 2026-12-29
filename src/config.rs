@@ -3,7 +3,7 @@ use std::{collections::HashMap, env, net::SocketAddr, path::Path, str::FromStr, 
 use http::HeaderValue;
 use url::Url;
 
-use crate::auth::DevelopmentAuthConfig;
+use crate::auth::{DevelopmentAuthConfig, LocalAccountConfig};
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -18,6 +18,7 @@ pub struct AppConfig {
     pub max_upstream_response_bytes: usize,
     pub orthanc: Option<OrthancConfig>,
     pub development_auth: Option<DevelopmentAuthConfig>,
+    pub local_account: Option<LocalAccountConfig>,
 }
 
 impl std::fmt::Debug for AppConfig {
@@ -37,6 +38,7 @@ impl std::fmt::Debug for AppConfig {
             )
             .field("orthanc", &self.orthanc)
             .field("development_auth", &self.development_auth)
+            .field("local_account", &self.local_account)
             .finish()
     }
 }
@@ -197,30 +199,56 @@ impl AppConfig {
             .transpose()?
             .unwrap_or_default();
 
-        let dev_auth_token = vars
-            .get("PACS_DEV_AUTH_TOKEN")
-            .filter(|value| !value.is_empty());
-        let dev_auth_subject = vars
-            .get("PACS_DEV_AUTH_SUBJECT")
+        let development_auth = if environment == AppEnvironment::Development {
+            let dev_auth_token = vars
+                .get("PACS_DEV_AUTH_TOKEN")
+                .filter(|value| !value.is_empty());
+            let dev_auth_subject = vars
+                .get("PACS_DEV_AUTH_SUBJECT")
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty());
+            let dev_auth_allow_all_studies =
+                parse_or_default(vars, "PACS_DEV_AUTH_ALLOW_ALL_STUDIES", false)?;
+            match (dev_auth_token, dev_auth_subject, dev_auth_allow_all_studies) {
+                (None, None, false) => None,
+                (Some(token), Some(subject), true)
+                    if bind_addr.ip().is_loopback()
+                        && token.len() >= 32
+                        && subject.len() <= 128 =>
+                {
+                    Some(DevelopmentAuthConfig {
+                        token: token.to_owned(),
+                        subject: subject.to_owned(),
+                    })
+                }
+                _ => return Err(ConfigError::Invalid("PACS_DEV_AUTH_*")),
+            }
+        } else {
+            None
+        };
+
+        let local_username = vars
+            .get("PACS_LOCAL_USERNAME")
             .map(|value| value.trim())
             .filter(|value| !value.is_empty());
-        let dev_auth_allow_all_studies =
-            parse_or_default(vars, "PACS_DEV_AUTH_ALLOW_ALL_STUDIES", false)?;
-        let development_auth = match (dev_auth_token, dev_auth_subject, dev_auth_allow_all_studies)
-        {
-            (None, None, false) => None,
-            (Some(token), Some(subject), true)
-                if environment == AppEnvironment::Development
-                    && bind_addr.ip().is_loopback()
-                    && token.len() >= 32
-                    && subject.len() <= 128 =>
+        let local_password = vars
+            .get("PACS_LOCAL_PASSWORD")
+            .filter(|value| !value.is_empty());
+        let local_account = match (local_username, local_password) {
+            (None, None) => None,
+            (Some(username), Some(password))
+                if username.len() <= 128 && (12..=1024).contains(&password.len()) =>
             {
-                Some(DevelopmentAuthConfig {
-                    token: token.to_owned(),
-                    subject: subject.to_owned(),
+                Some(LocalAccountConfig {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
                 })
             }
-            _ => return Err(ConfigError::Invalid("PACS_DEV_AUTH_*")),
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "PACS_LOCAL_USERNAME/PACS_LOCAL_PASSWORD",
+                ));
+            }
         };
 
         let orthanc = orthanc_config(vars, environment);
@@ -237,6 +265,7 @@ impl AppConfig {
             max_upstream_response_bytes,
             orthanc,
             development_auth,
+            local_account,
         })
     }
 }
@@ -416,7 +445,8 @@ mod tests {
         assert!(AppConfig::from_sources(&vars, &HashMap::new()).is_err());
         vars.insert("API_BIND_ADDR".into(), "127.0.0.1:8080".into());
         vars.insert("APP_ENV".into(), "production".into());
-        assert!(AppConfig::from_sources(&vars, &HashMap::new()).is_err());
+        let production = AppConfig::from_sources(&vars, &HashMap::new()).unwrap();
+        assert!(production.development_auth.is_none());
     }
 
     #[test]

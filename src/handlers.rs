@@ -4,9 +4,9 @@ use axum::{
     Json,
     body::Body,
     extract::{Extension, Path, RawQuery, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     app::AppState,
-    auth::{AuthenticatedPrincipal, DevelopmentAuthConfig},
+    auth::{AuthenticatedPrincipal, DevelopmentAuthConfig, LocalAuthService},
     authorization::{Action, Resource},
     errors::ApiError,
     models::{InstanceMetadata, InstanceSummary, Page, Pagination, SeriesSummary, StudySummary},
@@ -42,6 +42,115 @@ pub(crate) async fn development_auth(
         }
     }
     next.run(request).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct SessionResponse {
+    authenticated: bool,
+    username: Option<String>,
+}
+
+fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == "pacs_session").then_some(value)
+        })
+}
+
+pub(crate) async fn local_auth(
+    State(service): State<Option<LocalAuthService>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if let (Some(service), Some(token)) = (service, session_cookie(request.headers())) {
+        if service.is_valid_session(token) {
+            request.extensions_mut().insert(AuthenticatedPrincipal {
+                subject: service.username().to_owned(),
+            });
+        }
+    }
+    next.run(request).await
+}
+
+pub(crate) async fn login(
+    State(state): State<AppState>,
+    Json(body): Json<LoginRequest>,
+) -> Response {
+    let Some(service) = state.local_auth else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":{"code":"auth_unavailable","message":"Local authentication is not configured."}}))).into_response();
+    };
+    let Some(token) = service.login(&body.username, &body.password) else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":{"code":"invalid_credentials","message":"Username or password is incorrect."}}))).into_response();
+    };
+    let mut cookie = format!("pacs_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800");
+    if state.secure_cookies {
+        cookie.push_str("; Secure");
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::SET_COOKIE, cookie)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({"authenticated": true, "username": service.username()}).to_string(),
+        ))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(crate) async fn session_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let authenticated = state
+        .local_auth
+        .as_ref()
+        .zip(session_cookie(&headers))
+        .is_some_and(|(service, token)| service.is_valid_session(token));
+    let username = authenticated
+        .then(|| {
+            state
+                .local_auth
+                .as_ref()
+                .map(|service| service.username().to_owned())
+        })
+        .flatten();
+    let mut response = (
+        StatusCode::OK,
+        Json(SessionResponse {
+            authenticated,
+            username,
+        }),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub(crate) async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let (Some(service), Some(token)) = (state.local_auth.as_ref(), session_cookie(&headers)) {
+        service.logout(token);
+    }
+    let cookie = if state.secure_cookies {
+        "pacs_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
+    } else {
+        "pacs_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+    };
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::SET_COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn development_token_matches(expected: &str, provided: &str) -> bool {

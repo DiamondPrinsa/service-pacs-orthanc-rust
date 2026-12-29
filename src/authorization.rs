@@ -63,6 +63,36 @@ impl Authorizer for DenyAllAuthorizer {
     }
 }
 
+/// A single configured local account may read all PACS resources.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalAccountAuthorizer;
+
+impl Authorizer for LocalAccountAuthorizer {
+    fn is_allowed(
+        &self,
+        principal: Option<&AuthenticatedPrincipal>,
+        action: Action,
+        resource: &Resource,
+    ) -> bool {
+        principal.is_some()
+            && matches!(
+                (action, resource),
+                (Action::SearchStudies, Resource::StudySearch { .. })
+                    | (Action::ReadStudy, Resource::Study { .. })
+                    | (Action::ListSeries, Resource::Series { .. })
+                    | (Action::ListInstances, Resource::InstancesInSeries { .. })
+                    | (
+                        Action::ReadInstanceMetadata,
+                        Resource::InstanceMetadata { .. }
+                    )
+                    | (
+                        Action::ReadInstanceContent,
+                        Resource::InstanceContent { .. }
+                    )
+            )
+    }
+}
+
 /// Local-only development policy. The router enables this only when a static
 /// development token is configured and the API binds to a loopback address.
 #[derive(Clone)]

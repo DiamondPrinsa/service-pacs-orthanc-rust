@@ -4,8 +4,10 @@ use axum::{Router, middleware};
 use tower_http::cors::CorsLayer;
 
 use crate::{
-    auth::DevelopmentAuthConfig,
-    authorization::{Authorizer, DenyAllAuthorizer, StaticDevelopmentAuthorizer},
+    auth::{DevelopmentAuthConfig, LocalAuthService},
+    authorization::{
+        Authorizer, DenyAllAuthorizer, LocalAccountAuthorizer, StaticDevelopmentAuthorizer,
+    },
     config::AppConfig,
     handlers,
     pacs::OrthancDicomwebClient,
@@ -18,12 +20,18 @@ pub(crate) struct AppState {
     pub(crate) max_page_size: usize,
     pub(crate) max_page_offset: usize,
     pub(crate) development_auth: Option<DevelopmentAuthConfig>,
+    pub(crate) local_auth: Option<LocalAuthService>,
+    pub(crate) secure_cookies: bool,
 }
 
 pub fn router(config: AppConfig) -> Result<Router, reqwest::Error> {
-    let authorizer: Arc<dyn Authorizer> = match config.development_auth.as_ref() {
-        Some(dev_auth) => Arc::new(StaticDevelopmentAuthorizer::new(dev_auth.subject.clone())),
-        None => Arc::new(DenyAllAuthorizer),
+    let authorizer: Arc<dyn Authorizer> = match (
+        config.development_auth.as_ref(),
+        config.local_account.as_ref(),
+    ) {
+        (Some(dev_auth), _) => Arc::new(StaticDevelopmentAuthorizer::new(dev_auth.subject.clone())),
+        (None, Some(_)) => Arc::new(LocalAccountAuthorizer),
+        (None, None) => Arc::new(DenyAllAuthorizer),
     };
     router_with_authorizer(config, authorizer)
 }
@@ -41,12 +49,21 @@ pub(crate) fn router_with_authorizer(
         )
         .ok()
     });
+    let local_auth = config
+        .local_account
+        .as_ref()
+        .map(LocalAuthService::new)
+        .transpose()
+        .expect("validated local account credentials must be hashable");
+    let secure_cookies = config.environment == crate::config::AppEnvironment::Production;
     let state = AppState {
         pacs,
         authorizer,
         max_page_size: config.max_page_size,
         max_page_offset: config.max_page_offset,
         development_auth: config.development_auth,
+        local_auth: local_auth.clone(),
+        secure_cookies,
     };
     let cors = CorsLayer::new()
         .allow_origin(config.allowed_cors_origins)
@@ -56,9 +73,16 @@ pub(crate) fn router_with_authorizer(
             http::header::CONTENT_TYPE,
             http::HeaderName::from_static("x-request-id"),
         ])
-        .expose_headers([http::HeaderName::from_static("x-request-id")]);
+        .expose_headers([http::HeaderName::from_static("x-request-id")])
+        .allow_credentials(true);
 
     Ok(Router::new()
+        .route("/api/v1/auth/login", axum::routing::post(handlers::login))
+        .route(
+            "/api/v1/auth/session",
+            axum::routing::get(handlers::session_status),
+        )
+        .route("/api/v1/auth/logout", axum::routing::post(handlers::logout))
         .route("/health", axum::routing::get(handlers::health))
         .route("/ready", axum::routing::get(handlers::readiness))
         .route(
@@ -98,6 +122,10 @@ pub(crate) fn router_with_authorizer(
         .layer(middleware::from_fn_with_state(
             state.development_auth.clone(),
             handlers::development_auth,
+        ))
+        .layer(middleware::from_fn_with_state(
+            local_auth,
+            handlers::local_auth,
         ))
         .with_state(state))
 }
