@@ -4,11 +4,9 @@ info:
   version: 0.1.0
   description: >-
     Read-only, server-side DICOMweb API. Orthanc credentials and upstream URLs
-    are never supplied by clients. PACS routes require a trusted principal and
-    an allowing Authorizer; the default service configuration denies all PACS
-    operations. A local-only static development bearer token is available only
-    with explicit development configuration and loopback binding; it is not a
-    production authentication mechanism.
+    are never supplied by clients. PACS routes require an authenticated local
+    account session. The initial shared local account grants read access to all
+    studies; configure credentials only in the Rust service environment.
 servers:
   - url: http://127.0.0.1:8080
     description: Local development default
@@ -16,9 +14,57 @@ tags:
   - name: Service
   - name: Studies
   - name: Instances
+security:
+  - pacsSessionCookie: []
 paths:
+  /api/v1/auth/login:
+    post:
+      security: []
+      tags: [Service]
+      operationId: login
+      summary: Create a local account session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+      responses:
+        '200':
+          description: Session created; the response sets the HttpOnly pacs_session cookie.
+        '401': { description: Invalid username or password }
+        '503': { description: Local account is not configured }
+  /api/v1/auth/session:
+    get:
+      security: []
+      tags: [Service]
+      operationId: sessionStatus
+      summary: Check the current local account session
+      responses:
+        '200':
+          description: Session status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authenticated, username]
+                properties:
+                  authenticated: { type: boolean }
+                  username: { type: [string, 'null'] }
+  /api/v1/auth/logout:
+    post:
+      tags: [Service]
+      operationId: logout
+      summary: Revoke the current local account session
+      responses:
+        '204': { description: Session revoked and cookie cleared }
   /health:
     get:
+      security: []
       tags: [Service]
       operationId: health
       summary: Check that the API process responds
@@ -33,6 +79,7 @@ paths:
           $ref: '#/components/responses/RequestTimeout'
   /ready:
     get:
+      security: []
       tags: [Service]
       operationId: readiness
       summary: Check the configured Orthanc DICOMweb connection
@@ -57,9 +104,8 @@ paths:
       operationId: searchStudies
       summary: Search studies using validated QIDO-RS filters
       description: >-
-        Requires an authenticated principal attached by trusted middleware and
-        an allowing Authorizer. This repository's default Authorizer denies the
-        operation. Search results are filtered by per-study authorization.
+        Requires a valid local account session. The configured shared account
+        currently has read access to all studies.
         Unknown or duplicate query parameters are rejected. Numeric limits are
         capped by MAX_PAGE_SIZE and MAX_PAGE_OFFSET.
       parameters:
@@ -330,6 +376,11 @@ paths:
         '504':
           $ref: '#/components/responses/UpstreamTimeout'
 components:
+  securitySchemes:
+    pacsSessionCookie:
+      type: apiKey
+      in: cookie
+      name: pacs_session
   parameters:
     StudyUid:
       name: studyInstanceUid
@@ -491,7 +542,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Forbidden:
-      description: Missing trusted principal or authorization denied.
+      description: Missing or invalid local account session.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }

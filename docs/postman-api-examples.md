@@ -6,7 +6,7 @@ Import `postman-api-collection.json` and set the collection variable `baseUrl` t
 
 ## Authentication behavior
 
-`/health` and `/ready` do not require caller authentication. Every `/api/v1/...` PACS route asks the configured `Authorizer` for permission. Without explicit local development auth configuration, the router uses `DenyAllAuthorizer` and PACS calls return `403 Forbidden`. Production does not treat request headers as identity. The local-only static development token is documented in the Rust README; it is not a production credential. A trusted middleware integration must attach an `AuthenticatedPrincipal` and an approved authorizer must allow the requested resource before production PACS calls can succeed.
+`/health` and `/ready` do not require caller authentication. Sign in with `POST /api/v1/auth/login`; Rust sets an `HttpOnly` session cookie. Keep and send that cookie with the PACS requests. `GET /api/v1/auth/session` reports whether the cookie is valid, and `POST /api/v1/auth/logout` revokes it. If local account credentials are not configured, login returns `503` and PACS routes remain denied. A configured shared local account can read all studies; see the Rust README for its limitations.
 
 Orthanc Basic credentials are separate server-side configuration (`ORTHANC_USERNAME` and `ORTHANC_PASSWORD`). They are sent by the service to Orthanc, not by Postman to this API. Keep those credentials out of the collection. `/ready` checks that configured upstream connection; it does not authenticate the Postman caller.
 

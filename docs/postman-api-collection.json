@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "7e0c6780-4c36-4c2e-a411-e85162c714ad",
     "name": "Standalone Orthanc API service",
-    "description": "Verified GET examples. PACS routes currently return 403 with the default DenyAllAuthorizer; no caller authentication header is implemented.",
+    "description": "GET examples for PACS routes. Sign in at /api/v1/auth/login first and keep the returned pacs_session cookie in the Postman cookie jar.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [

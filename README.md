@@ -32,6 +32,8 @@ All variables are optional for process startup. The Orthanc URL and credentials 
 | `ORTHANC_DICOMWEB_BASE_URL` | Required for readiness and PACS requests | Absolute `http` or `https` URL with a host; no user info, query, or fragment | Internal URL; treat as sensitive configuration |
 | `ORTHANC_USERNAME` | Required for readiness and PACS requests | Non-empty string | Yes |
 | `ORTHANC_PASSWORD` | Required for readiness and PACS requests | Non-empty string | Yes |
+| `PACS_LOCAL_USERNAME` | Empty (PACS routes stay denied) | Shared local account username, up to 128 characters | Yes |
+| `PACS_LOCAL_PASSWORD` | Empty (PACS routes stay denied) | Shared local account password, at least 12 characters | Yes |
 | `REQUEST_TIMEOUT_SECS` | `30` | Integer from 1 to 300 | No |
 | `ORTHANC_READINESS_TIMEOUT_SECS` | `2` | Integer from 1 to 30 | No |
 | `ALLOWED_CORS_ORIGINS` | Empty (no origins allowed) | Comma-separated HTTP(S) origins, without path, query, or fragment | No |
@@ -71,15 +73,13 @@ Not covered by the allowlist: other ECG variants (including ambulatory and 32-bi
 
 ### Future frontend consumption
 
-A future authenticated frontend can call the API routes with `fetch`, check the HTTP status and `Content-Type`, then consume the response body as a stream or use `response.blob()` when the browser workflow needs a local PDF/JPEG object. The original DICOM route returns DICOM bytes and should be handled by a DICOM-aware client; it is not a browser image URL. The service provides attachment disposition and does not enable direct browser access to Orthanc. The frontend must use the API's trusted authentication mechanism and display an appropriate error if a response stream ends early.
+The authenticated Angular frontend calls these API routes with the Rust session cookie. The original DICOM route returns DICOM bytes and should be handled by a DICOM-aware client; it is not a browser image URL. The service provides attachment disposition and does not enable direct browser access to Orthanc.
 
-### Authorization integration status
+### Local account authentication
 
-Every PACS endpoint calls the `Authorizer` interface before contacting Orthanc. Outside the explicitly gated local development mode below, the service's default `DenyAllAuthorizer` rejects every PACS operation. Production does not treat client-supplied headers as identity. A trusted authentication integration must attach an `AuthenticatedPrincipal`, and an organization-approved authorizer must make resource-level decisions before the service is exposed to callers. Study search additionally checks access to each returned study. The test router injects a test authorizer only for tests.
+The Angular login page posts credentials to Rust. Rust verifies the configured shared local account using Argon2 and issues an eight-hour, in-memory session in an `HttpOnly` cookie. The browser never receives the account password as application configuration. Configure `PACS_LOCAL_USERNAME` and `PACS_LOCAL_PASSWORD` only in the Rust process environment or its local `.env`; use HTTPS in production so the cookie receives the `Secure` attribute. Angular and API must be on the same site for the `SameSite=Lax` cookie. Restarting the service invalidates all sessions. The account is shared, so audit records cannot distinguish individual staff members. Every authenticated session currently has read access to all PACS studies. Five consecutive failed login attempts pause further attempts for one minute.
 
-### Local-only static development identity
-
-For local UI work only, configure matching `PACS_DEV_AUTH_TOKEN` values in the Rust and Angular `.env` files, set `PACS_DEV_AUTH_SUBJECT=local-preview-developer`, and set `PACS_DEV_AUTH_ALLOW_ALL_STUDIES=true` in the Rust `.env`. The Rust process refuses this mode outside `APP_ENV=development` or when `API_BIND_ADDR` is not loopback. The token is sent by the browser and visible in its bundle; it is a mock local identity, not a production credential. Remove the token and disable the allow-all setting when local preview work is finished. Without the opt-in settings, the router keeps `DenyAllAuthorizer`.
+If either local account variable is absent, PACS routes remain denied (unless the local development-only static token is explicitly configured). The former `PACS_DEV_AUTH_*` settings remain supported only for loopback development; remove them when using local account login.
 
 The OpenAPI 3.1 contract for implemented routes is [docs/openapi.yaml](docs/openapi.yaml). For copyable Postman and curl examples, response shapes, validation limits, and the current authentication limitation, see [docs/postman-api-examples.md](docs/postman-api-examples.md). An importable collection is available at [docs/postman-api-collection.json](docs/postman-api-collection.json).
 
@@ -112,7 +112,7 @@ For production, inject every `ORTHANC_*` credential and other settings through t
 - Place the API and Orthanc on private, access-controlled networks. Permit API egress only to the configured Orthanc host and DICOMweb TLS port; permit inbound API traffic only from the trusted reverse proxy or approved callers. Orthanc must not be directly reachable from browsers or public networks.
 - Use HTTPS for Orthanc in production; configuration validation rejects an HTTP Orthanc URL in production mode. Install the issuing private CA in the container trust store when using an internal certificate authority. Do not disable certificate verification.
 - Terminate public TLS at a maintained reverse proxy or load balancer. Forward only the required API paths and health/readiness paths, set request and idle timeouts compatible with bounded streaming, and preserve the API response headers. The proxy must not inject identity headers that this service treats as authentication: no trusted identity middleware is implemented here.
-- The production router currently uses `DenyAllAuthorizer`. TLS and a reverse proxy do not replace the missing trusted authentication and authorization integration. Keep PACS routes inaccessible to application users until that integration is deployed and reviewed.
+- Keep the API on a private hospital network and restrict ingress to the Angular application or its reverse proxy. The shared account cannot provide per-user audit attribution.
 - Configure `ALLOWED_CORS_ORIGINS` with exact trusted `http(s)://host[:port]` origins. The default is empty. CORS is a browser policy, not authentication; it does not prevent non-browser clients from reaching an exposed API.
 - Keep Orthanc credentials and the internal DICOMweb URL server-side. Do not include them in frontend configuration, browser requests, logs, proxy access logs, or support examples.
 
@@ -126,5 +126,5 @@ For production, inject every `ORTHANC_*` credential and other settings through t
 - [x] Patient-content retrieval responses set `no-store, private`, `Pragma: no-cache`, and `nosniff`.
 - [x] CORS uses exact configured origins, allows only GET, and has no wildcard or credential allowance by default.
 - [x] Unsupported encapsulated types return 415. ECG waveform preview and rendered DICOM image capability remain false; retrieval is not represented as preview support.
-- [ ] Add and review trusted authentication, resource policy, audit requirements, and production identity propagation before enabling PACS access.
+- [ ] Review the shared local account, network restrictions, and audit requirements before enabling access to production studies.
 - [ ] Validate TLS certificates, private routing, proxy buffering/timeouts, firewall policy, secret injection, and Orthanc DICOMweb compatibility in the deployment environment.
